@@ -471,7 +471,7 @@ Tagging `v<version>` publishes to PyPI through GitHub Actions with trusted publi
 
 ## Related
 
-[pymutualinfo](https://github.com/calebdame/pymutualinfo) (`pip install pymutualinfo`, imported as `fastmi`) ranks and selects features by mutual information with mRMR, CMIM and JMI. Use it for feature selection before modeling, and outofsample to keep the modeling itself leak-free.
+[pymutualinfo](https://github.com/calebdame/pymutualinfo) (`pip install pymutualinfo`, `import pymutualinfo`) ranks and selects features by mutual information with mRMR, CMIM and JMI. Use it for feature selection before modeling, and outofsample to keep the modeling itself leak-free.
 
 ## License
 
