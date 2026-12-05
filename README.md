@@ -1,0 +1,474 @@
+# outofsample
+
+Scikit-learn-compatible wrappers that guarantee every prediction is made by a model that never saw the row during training. Designed for production tabular ML where the full dataset needs scores.
+
+## Install
+
+```bash
+pip install outofsample
+```
+
+## Quick Start
+
+```python
+from outofsample import OOSClassifier
+from sklearn.ensemble import RandomForestClassifier
+
+model = OOSClassifier(RandomForestClassifier(), id_col="id", cv=5)
+model.fit(X, y)
+
+predictions = model.predict(X)       # every row scored by a model that never saw it
+probabilities = model.predict_proba(X)
+```
+
+## How It Works
+
+Trains K fold models. Each row is predicted by the fold model that held it out. A general model trained on all data handles unseen IDs.
+
+```
+Training data    Fold 0 model    Fold 1 model    General model
+  ID=1  ───────> held out ──────> trained on ───> trained on
+  ID=2  ───────> trained on ────> held out ──────> trained on
+  ID=3  ───────> trained on ────> trained on ───> trained on  (new)
+```
+
+Works with any sklearn-compatible estimator: RandomForest, XGBoost, LightGBM, CatBoost, pipelines, etc.
+
+## OOSPipeline
+
+Chain transformers and estimators with guaranteed identical fold assignments across all steps:
+
+```python
+from outofsample import OOSPipeline
+from sklearn.preprocessing import StandardScaler
+
+pipe = OOSPipeline(
+    steps=[("scaler", StandardScaler()), ("clf", RandomForestClassifier())],
+    id_col="id", cv=5,
+)
+pipe.fit(X, y)
+pipe.predict(X)
+```
+
+Target-dependent steps such as `TargetEncoder` are cross-fitted in a nested way (`nested="auto"`, the default): for every outer fold, the chain from the first target-dependent step onwards is refitted on the other folds with inner cross-fitting, so no model on a training row's prediction path — transformer or final fold model — has seen that fold's targets, directly or through features. Unseen IDs use the regular general chain. Each nested step costs about `K * K` extra fits; pipelines without target-dependent steps are unaffected.
+
+```python
+from sklearn.preprocessing import TargetEncoder
+
+pipe = OOSPipeline(
+    steps=[("encoder", TargetEncoder()), ("clf", RandomForestClassifier())],
+    id_col="id", cv=5,
+)
+```
+
+Transformers that accept `y=None` but use the target when given (e.g. `SelectKBest`) cannot be detected — pass `nested=True` to nest every step. Nesting needs a plain, `OOSClassifier` or `OOSRegressor` final step.
+
+Supports `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalQuantileRegressor` and `OOSConformalClassifier` as final steps:
+
+```python
+from outofsample import OOSCalibratedClassifier, OOSConformalRegressor
+
+# Calibrated probabilities
+OOSPipeline(
+    steps=[("scaler", StandardScaler()),
+           ("clf", OOSCalibratedClassifier(RandomForestClassifier(), calibration_method="auto"))],
+    id_col="id", cv=5,
+)
+
+# Prediction intervals
+OOSPipeline(
+    steps=[("scaler", StandardScaler()),
+           ("reg", OOSConformalRegressor(GradientBoostingRegressor(), alpha=0.1, normalize=True))],
+    id_col="id", cv=5,
+)
+```
+
+## Probability Calibration
+
+Cross-calibrated probability estimates. Both the base model and calibrator are fully out-of-sample:
+
+```python
+from outofsample import OOSCalibratedClassifier
+
+model = OOSCalibratedClassifier(
+    RandomForestClassifier(),
+    id_col="id", cv=5,
+    calibration_method="auto",  # picks best from platt/beta/isotonic/temperature
+)
+model.fit(X, y)
+calibrated_probs = model.predict_proba(X)
+```
+
+| Method | Description |
+|---|---|
+| `"auto"` | Fits all methods, picks best by Brier score |
+| `"platt"` (default) | Platt scaling (2 params) |
+| `"beta"` | Beta calibration (3 params, captures asymmetry) |
+| `"isotonic"` | Non-parametric, monotonic |
+| `"temperature"` | Single scaling parameter |
+
+Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended.
+
+## Conformal Prediction Intervals
+
+Distribution-free prediction intervals with finite-sample coverage guarantees:
+
+```python
+from outofsample import OOSConformalRegressor
+
+model = OOSConformalRegressor(
+    GradientBoostingRegressor(),
+    id_col="id", cv=5,
+    alpha=0.1,          # 90% intervals
+    normalize=True,     # adaptive widths (wider in uncertain regions)
+)
+model.fit(X, y)
+
+intervals = model.predict_interval(X)  # (n, 2): [lower, upper]
+model.coverage(X, y)                   # verify ~90%
+model.interval_width(X)                # per-sample widths
+
+model.predict_interval(X, alpha=0.05)  # any alpha at predict time — no refit
+
+model.coverage_curve(X, y)                    # coverage/width across alphas
+model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
+```
+
+| Parameter | Description |
+|---|---|
+| `alpha` | Miscoverage rate (0.1 = 90% intervals) |
+| `normalize` | Adaptive widths via OOS residual prediction |
+| `symmetric` | `False` for independent upper/lower scaling |
+| `conformal_cv` | `"cross"`, `"hybrid"`, or int for sub-fold quantiles |
+| `mondrian` | Bin-conditional coverage: `"difficulty"` or a feature column — coverage holds within each bin |
+| `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+; jackknife+ via `cv="loo"`) |
+
+## Conformalized Quantile Regression
+
+Adaptive intervals from quantile models, with the conformal coverage guarantee (Romano et al., 2019). Lower (`alpha/2`) and upper (`1 - alpha/2`) quantile models are fitted out-of-sample on shared folds and their band is widened or shrunk by the conformal quantile of the OOS scores `max(q_lo - y, y - q_hi)`:
+
+```python
+from outofsample import OOSConformalQuantileRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+model = OOSConformalQuantileRegressor(
+    HistGradientBoostingRegressor(),  # quantile loss configured automatically
+    id_col="id", cv=5, alpha=0.1,
+)
+model.fit(X, y)
+model.predict_interval(X)        # (n, 2), widths follow the local noise level
+model.coverage(X, y)
+```
+
+The quantile level is set automatically for `GradientBoostingRegressor`, `HistGradientBoostingRegressor`, `QuantileRegressor`, LightGBM, XGBoost and CatBoost regressors (also as the last step of an sklearn `Pipeline`); otherwise pass `quantile_param` or explicit `lower_estimator` / `upper_estimator`. `symmetric=False` conformalizes the two tails separately. `predict_interval(X, alpha=...)` accepts any alpha (the margin is recomputed from the stored scores, so coverage holds), but the quantile models stay at the fitted levels, so refit for the tightest intervals at a very different alpha. `predict` returns the interval midpoint.
+
+## Conformal Prediction Sets (Classification)
+
+Sets of labels that contain the true class with probability at least `1 - alpha`, built from out-of-sample probabilities:
+
+```python
+from outofsample import OOSConformalClassifier
+
+model = OOSConformalClassifier(
+    RandomForestClassifier(), id_col="id", cv=5,
+    alpha=0.1, method="aps",      # "lac", "aps" or "raps"
+)
+model.fit(X, y)
+model.predict_set(X)                      # (n, n_classes) booleans, columns = classes_
+model.predict_set(X, return_labels=True)  # list of label arrays
+model.set_size(X)
+model.coverage(X, y, alpha=0.05)          # any alpha at predict time, no refit
+```
+
+| Parameter | Description |
+|---|---|
+| `method` | `"aps"` (adaptive prediction sets), `"raps"` (APS + rank penalty `lam * max(0, rank - k_reg)`, trims large sets), `"lac"` (`1 - p_y`, smallest average sets) |
+| `randomized` | Randomized APS/RAPS scores for exact rather than conservative coverage (seeded by `random_state`) |
+| `mondrian` | `"class"` for class-conditional coverage: every true class is covered at `1 - alpha` |
+| `allow_empty` | `False` (default) replaces an empty set with the most probable label |
+
+Both wrappers follow the package's routing: training IDs use the fold models that held them out and a conformal quantile from the other folds' scores; unseen IDs use the general models and the quantile of all scores. Both work as the final step of `OOSPipeline` and with `save_model` / `load_model`.
+
+## Stacking
+
+Leak-free stacking: base estimators produce out-of-sample predictions on shared folds (respecting `id_col` duplicates and `group_col`), and a meta-model is trained on them:
+
+```python
+from outofsample import OOSStackingClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+
+stack = OOSStackingClassifier(
+    estimators=[("rf", RandomForestClassifier()), ("lr", LogisticRegression())],
+    final_estimator=LogisticRegression(),   # default; RidgeCV for OOSStackingRegressor
+    id_col="id", cv=5,
+)
+stack.fit(X, y)
+stack.predict_proba(X)          # training rows: out-of-sample stacked predictions
+stack.get_oos_predictions()     # same values, computed during fit
+stack.transform(X)              # the meta-features each row is scored with
+```
+
+Each training row in fold k is scored by the base models fitted without fold k and the fold-k meta-model. Plain stacking would train that meta-model on base predictions from models that saw fold k's targets (second-order leakage), so the fold-k meta-model is instead trained on *nested* cross-fitted base predictions: for every other fold j, the base estimators are refitted on the folds outside {k, j}. This costs `K * (K - 1)` extra fits per base estimator and needs `cv >= 3`; `nested=False` skips it but raises under `strict=True` because it leaks. Rows with unseen IDs go through the base general models and a general meta-model trained on the out-of-sample meta-features.
+
+| Parameter | Description |
+|---|---|
+| `estimators` | List of `(name, estimator)` base models |
+| `final_estimator` | Meta-model (`LogisticRegression()` / `RidgeCV()` by default) |
+| `stack_method` | `"auto"` (`predict_proba` > `decision_function` > `predict`), or a method name; binary probabilities give one column per estimator |
+| `passthrough` | Also feed the original features to the meta-model |
+| `nested` | Nested cross-fitting of the meta-model's training features (default `True`, leak-free) |
+
+## Positive-Unlabeled (PU) Learning
+
+For data where only some positives are labeled and everything else is unlabeled (`s`: 1 = labeled positive, 0 = unlabeled):
+
+```python
+from outofsample import OOSPUClassifier
+
+model = OOSPUClassifier(
+    RandomForestClassifier(), id_col="id", cv=5,
+    method="elkan-noto",      # or "bagging"
+    c_estimator="auto",       # propensity estimator picked by masked validation
+)
+model.fit(X, s)
+
+model.predict_proba(X)        # corrected P(y=1|x)
+model.c_, model.c_ci_         # labeling propensity + bootstrap CI (asymmetric)
+model.prior_, model.prior_ci_ # class prior + CI
+model.predict_uncertainty(X)  # per-sample [lower, upper] bands
+```
+
+| Parameter | Description |
+|---|---|
+| `method` | `"elkan-noto"` (OOS + calibrated scores → propensity correction), `"weighted"` (two-stage retrain on weighted duplicates — best ranking), or `"bagging"` (Mordelet–Vert ensemble with out-of-bag percentile uncertainty) |
+| `c_estimator` | `"e1"` (mean), `"e3"` (max), `"quantile"`, or `"auto"` (masked-holdout selection) |
+| `prior` | Known class prior; overrides estimation via the SCAR identity |
+| `mask_frac` | Fraction of labeled positives hidden for internal validation |
+| `refine_rounds` | Iterative pseudo-labeling: flip the most confident unlabeled rows to positive, CI-gated, with masked-holdout stopping |
+
+Prediction sets and probability intervals:
+
+```python
+model.predict_set(X, alpha=0.1)      # {0}/{1}/{0,1} sets; P(1 in set | y=1) >= 1-alpha under SCAR
+                                     # ({0} side is best-effort — no labeled negatives)
+# with calibration_method="venn-abers":
+model.predict_proba_interval(X)      # calibrated [p0, p1] bands, c-CI adjusted
+```
+
+All CIs are percentile-based (asymmetric supported throughout). Internal validation metrics land in `pu_validation_`; refinement history in `refine_history_` and `flipped_ids_`.
+
+## Group-Aware Splitting
+
+For panel/longitudinal data where rows share a group identity (e.g., multiple observations per customer), use `group_col` to keep all rows from the same group in the same fold:
+
+```python
+model = OOSClassifier(
+    estimator, id_col="row_id", cv=5,
+    group_col="customer_id",  # all rows per customer in same fold
+)
+```
+
+Uses `StratifiedGroupKFold` when `stratified=True` (default for classifiers).
+
+## Refreshing With New Data
+
+`refresh` adds new rows and IDs to a fitted `OOSClassifier`, `OOSRegressor` or `OOSTransformer` without retraining every fold model. Pass the **full updated training set** (old rows plus new ones) — the package does not cache training data:
+
+```python
+model = OOSClassifier(RandomForestClassifier(), id_col="id", cv=5).fit(X, y)
+
+model.refresh(X_all, y_all)                     # strategy="append" (default)
+model.refresh(X_all, y_all, strategy="assign")
+model.refresh_info_  # new IDs, new fold, which fold models / general model were refit
+```
+
+| | `"append"` (default) | `"assign"` |
+|---|---|---|
+| New IDs go to | one new fold | existing folds, by a stable hash of the ID (or group) |
+| Training cost | general model only (1 fit) | every fold model whose training rows changed + general model |
+| New fold's model | previous general model (never saw the new rows) | — |
+| Existing fold models | unchanged, do not learn from the new rows | retrained on the current data when stale |
+| Fold layout | one extra fold per refresh that adds IDs | unchanged |
+
+Guarantees, for both strategies:
+
+- No row is ever routed to a model that trained on its ID — or its group with `group_col`. IDs and groups seen before keep their fold; all rows of a new ID or group share a fold.
+- Fold assignment of new IDs is deterministic: the same ID lands in the same fold in every process, independent of `random_state` and of Python hash randomization.
+- Models whose training rows are unchanged are skipped, detected with row fingerprints (features, ID, group, target and per-sample fit params such as `sample_weight`) stored at `fit` and kept by `save_model`. A refresh with unchanged data is a no-op.
+- The general model is retrained on all rows whenever anything changed, so unseen IDs use the newest model.
+
+Limitations:
+
+- `"assign"` with new IDs in every fold retrains every fold model; it saves work when changes are confined to a few folds (e.g. corrected labels). `"append"` keeps refreshes cheap, but older fold models grow stale and folds become uneven — call `fit` periodically to rebalance.
+- A known ID or group must not change fold: moving an ID into a group held by another fold raises. Rows of old IDs missing from `X` are simply dropped from the training sets of the models that are retrained.
+- Fingerprints are dtype-sensitive (e.g. `int` vs `float` after a CSV round-trip); such a change only causes extra refits, never leakage.
+- `cv_results_` and `get_oos_predictions()` are recomputed on the refreshed data by scoring every row with its routed fold model.
+- Models loaded from files written by earlier versions, or fitted with a custom splitter that does not hold every row out exactly once (`strict=False`), cannot be refreshed. Composite wrappers (`OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalQuantileRegressor`, `OOSConformalClassifier`, `OOSPUClassifier`, `OOSStackingClassifier`, `OOSStackingRegressor`, `OOSPipeline`) raise `NotImplementedError`: their calibrators and conformal scores depend on every fold, so refit them with `fit`.
+
+## Additional Features
+
+**One-shot predictions:**
+```python
+from outofsample import predict_oos
+result = predict_oos(estimator, X, y, id_col="id", cv=5, scoring=["accuracy"])
+```
+
+**OOS transformers:**
+```python
+from outofsample import OOSTransformer
+oos_scaler = OOSTransformer(StandardScaler(), id_col="id", cv=5)
+X_oos = oos_scaler.fit_transform(X, y)
+```
+
+**SHAP integration:**
+```python
+from outofsample import SHAPWrapper
+sw = SHAPWrapper(fitted_model)
+shap_values = sw.shap_values(X_features, ids)  # fold-aware explanations
+```
+
+**Persistence** (all wrappers, including calibrated/conformal/PU/pipeline composites and stacking):
+```python
+from outofsample import save_model, load_model
+save_model(model, "models/", name="RF", version="v1")
+loaded = load_model("models/", name="RF", version="v1")
+```
+
+Two serializers are available. The default, `format="joblib"`, pickles the fitted estimators and wrapper state; `format="skops"` (`pip install "outofsample[skops]"`) stores the same objects with [skops](https://skops.readthedocs.io) and never unpickles anything:
+
+```python
+from outofsample import get_untrusted_types
+
+save_model(model, "models/", name="RF", version="v1", format="skops")
+
+get_untrusted_types("models/", name="RF", version="v1")
+# ['sklearn.tree._tree.Tree']  -- inspect before trusting
+loaded = load_model("models/", name="RF", version="v1", trusted=["sklearn.tree._tree.Tree"])
+```
+
+| | `format="joblib"` (default) | `format="skops"` |
+|---|---|---|
+| Loading untrusted files | Unsafe: unpickling can execute arbitrary code | No pickle; object types outside the skops defaults must be named in `trusted`, otherwise `load_model` raises `UntrustedTypesError` before deserializing anything |
+| Supported models | Anything picklable | Anything skops can store; some types need trust: sklearn trees (`sklearn.tree._tree.Tree`, `...TreePredictor`), XGBoost, LightGBM and CatBoost models, custom CV splitters |
+| Dependencies | none | `skops` |
+| Older artifacts | All earlier artifacts load unchanged | n/a |
+
+The serializer is recorded in the artifact metadata and detected by `load_model`. ID maps and bag data are stored as npz/JSON in both formats. In a skops artifact `.joblib` files are never opened, and a component saved with a different serializer is refused. numpy, scipy and scikit-learn types trusted by skops, this package's own types and `datetime` values are accepted without listing them. Trusting a type means trusting that restoring its attributes is harmless; only load joblib artifacts from sources you trust.
+
+## Diagnostics
+
+**Routing: how many rows get out-of-sample scores?** Rows whose ID was seen during training are scored by the fold model that held them out; rows with unseen IDs go to the general model. `routing_report` tells you the split without predicting, and every prediction call records the same statistics in `last_routing_`:
+
+```python
+from outofsample import routing_report
+
+routing_report(model, X_score)
+# {'n_rows': 80, 'n_seen': 50, 'n_general': 30, 'share_general': 0.375,
+#  'fold_counts': {0: 13, 1: 9, 2: 16, 3: 12}}
+
+model.predict(X_score)
+model.last_routing_          # same dict, for the most recent predict/predict_proba/transform call
+```
+
+Works for every wrapper (calibrated, conformal, CQR, conformal sets, PU, stacking, `OOSPipeline`) and for models restored with `load_model`. A high `share_general` on data you expected to overlap the training set usually points to re-keyed or re-typed IDs.
+
+**Distribution shift between training and scoring data:**
+
+```python
+from outofsample import drift_report, classifier_two_sample_test
+
+drift_report(X_train, X_score, model=model)   # per feature; drops the model's id/group columns
+classifier_two_sample_test(X_train, X_score, model=model, random_state=0)
+# {'auc': 0.51, 'p_value': 0.31, 'n_reference': ..., 'n_current': ..., 'top_features': None}
+```
+
+| Output | Meaning |
+|---|---|
+| `psi` | Population stability index over reference quantile bins (numeric) or categories; missing values get their own bin |
+| `severity` | `"none"` (PSI < 0.1), `"moderate"` (0.1–0.25), `"major"` (≥ 0.25) |
+| `test`, `statistic`, `p_value` | Kolmogorov-Smirnov (numeric) or chi-square (categorical), unadjusted |
+| `missing_reference`, `missing_current`, `missing_delta` | Share of missing values and its change |
+| `auc` (two-sample test) | Out-of-sample AUC of a domain classifier (reference vs current); ~0.5 means no detectable shift, and it catches joint shifts per-feature tests miss |
+
+Nothing is stored on the model; pass the reference data explicitly.
+
+## API Reference
+
+### Classes
+
+| Class | Description |
+|---|---|
+| `OOSClassifier` | K-fold OOS classifier wrapper |
+| `OOSRegressor` | K-fold OOS regressor wrapper |
+| `OOSTransformer` | K-fold OOS transformer wrapper |
+| `OOSCalibratedClassifier` | Calibrated OOS classifier |
+| `OOSConformalRegressor` | Conformal prediction intervals |
+| `OOSConformalQuantileRegressor` | Conformalized quantile regression (adaptive intervals) |
+| `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
+| `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
+| `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
+| `OOSPipeline` | Chain steps with shared folds (nested cross-fitting for target-dependent steps) |
+| `SHAPWrapper` | SHAP explainability adapter |
+
+### Functions
+
+| Function | Description |
+|---|---|
+| `OOSModel(estimator, **kw)` | Factory returning OOSClassifier or OOSRegressor |
+| `predict_oos(estimator, X, y, ...)` | One-shot OOS predictions |
+| `save_model` / `load_model` | Persistence (`format="joblib"` or `"skops"`) |
+| `get_untrusted_types` | Types a skops artifact needs trusted before loading |
+| `routing_report(model, X)` | Share of rows routed to fold models vs the general model |
+| `drift_report(X_ref, X_cur)` | Per-feature PSI, KS/chi-square, missing-share shift |
+| `classifier_two_sample_test(X_ref, X_cur)` | Domain-classifier AUC test for multivariate shift |
+
+### Common Parameters
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `estimator` | estimator | required | Any sklearn-compatible estimator |
+| `id_col` | str, int, None | `"id"` | Row identifier column |
+| `cv` | int or splitter | `5` | Number of folds |
+| `random_state` | int or None | `None` | Seed for splitting |
+| `stratified` | bool | `True` | Stratified folds for classifiers |
+| `group_col` | str or None | `None` | Group column for panel data |
+| `scoring` | str, list, dict, None | `None` | Metric names, or a dict of names / functions `f(y_true, y_pred)` |
+| `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs, target-dependent `OOSPipeline` steps) or a metric name is unknown |
+
+**Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), and target-dependent transformer steps in `OOSPipeline` that cannot be cross-fitted in a nested way (with `nested=False`, a calibrated or conformal final step, or a splitter that does not hold every row out exactly once). Pass `strict=False` to downgrade these to warnings.
+
+Conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals — no finite margin carries the coverage guarantee there; `fit` warns when it happens.
+
+## Leakage gotchas
+
+[docs/leakage-gotchas.md](docs/leakage-gotchas.md) walks through the common ways cross-validation leaks (preprocessing fitted before the split, duplicate IDs across folds, in-sample scoring, stacking, time order, tuning on the evaluation folds) and how the wrappers avoid each. [`examples/leakage_demo.py`](examples/leakage_demo.py) shows the effect on a pure-noise target: naive recipes score ROC AUC 0.77–1.00, the OOS wrappers about 0.5.
+
+## Notebooks
+
+See `notebooks/` for walkthrough guides:
+
+1. **General Usage** — core API and OOSPipeline
+2. **Calibration** — probability calibration methods and strategies
+3. **Conformal Intervals** — constant, adaptive, and asymmetric intervals
+4. **End-to-End** — full CLV pipeline with encoding, calibration, intervals, and SHAP
+5. **PU Learning** — Elkan–Noto correction, bagging uncertainty, masked validation, refinement
+
+## Development
+
+```bash
+git clone https://github.com/calebdame/outofsample.git
+cd outofsample
+conda create -n outofsample python=3.12 -y
+conda activate outofsample
+pip install -e ".[dev,all]"
+pytest tests/
+```
+
+## Releasing
+
+Tagging `v<version>` publishes to PyPI through GitHub Actions with trusted publishing (no stored token). See [docs/releasing.md](docs/releasing.md) for the one-time setup and the release steps.
+
+## License
+
+BSD 3-Clause (Caleb Dame)

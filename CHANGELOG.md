@@ -1,0 +1,133 @@
+# Changelog
+
+## 1.1.0 (2026-12-04)
+
+Minor release: the strict-mode behavior changes below are why this is 1.1.0 rather than a patch.
+
+### Added
+
+- Release workflow (`.github/workflows/release.yml`): pushing a `v<version>` tag checks the tag against the package version, builds and `twine check`s the sdist and wheel, tests the installed wheel, publishes to PyPI via trusted publishing (OIDC) and creates a GitHub release; setup in `docs/releasing.md`
+- "Leakage gotchas" docs page (`docs/leakage-gotchas.md`) with a runnable naive-CV vs OOS demo on a pure-noise target (`examples/leakage_demo.py`)
+- `OOSStackingClassifier` / `OOSStackingRegressor` — leak-free stacking on shared folds (respecting `id_col` duplicates and `group_col`): each fold's meta-model is trained on nested cross-fitted base predictions (base estimators refitted without that fold), so no model in a training row's prediction path saw the row's fold, directly or through meta-features; unseen IDs use the base general models and a general meta-model. `stack_method`, `passthrough`, `transform` (routed meta-features), `get_oos_predictions`, `cv_results_` and `save_model`/`load_model` support. `nested=False` (faster, second-order leakage) raises under `strict=True`
+- `OOSPUClassifier` — positive-unlabeled learning built on OOS scores:
+  - `method="elkan-noto"`: propensity correction `P(y=1|x) = P(s=1|x)/c` with `c` estimated from out-of-sample calibrated scores of the labeled positives (`e1`/`e3`/`quantile`/`auto`); known-prior override via the SCAR identity
+  - `method="bagging"` (Mordelet–Vert): positive + unlabeled-subsample bags with out-of-bag scoring for every row; per-sample percentile uncertainty bands
+  - Percentile bootstrap CIs on `c_` and `prior_` — asymmetric by construction, as are all per-sample bands
+  - Masked-holdout internal validation (`mask_frac`): hides a fraction of labeled positives to score recovery; drives `c_estimator="auto"` selection; metrics in `pu_validation_` (masked recall, Lee & Liu criterion)
+  - Iterative refinement (`refine_rounds`): self-training loop that flips the most confident unlabeled rows to positive, gated by corrected OOS probability (or the CI lower bound with `ci_gated` bagging), with a frozen-propensity masked-recovery stopping rule (improve/plateau/degrade semantics, `patience`, `tol`); history in `refine_history_`, flips in `flipped_ids_`
+- `id_to_fold_` passthrough on `OOSCalibratedClassifier` and `OOSConformalRegressor`
+- Module-level `fit_single_calibrator` / `apply_single_calibrator` primitives in `_calibration` (shared with the PU module)
+- Multi-alpha conformal intervals: `predict_interval` / `coverage` / `interval_width` accept any `alpha` in (0, 1) at predict time — nonconformity scores are stored at fit, so no refit is needed (previously raised); works across cross/hybrid/cv modes and with `normalize=True`
+- Composite persistence: `save_model` / `load_model` now support `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSPUClassifier`, and `OOSPipeline` via recursive artifacts (inner OOS models nested in the base format, wrapper state in joblib); multi-alpha survives the roundtrip
+- Notebook `05_pu_learning.ipynb`: end-to-end PU walkthrough (Elkan-Noto correction, bagging uncertainty bands, masked validation, iterative refinement, persistence)
+- Mondrian (bin-conditional) conformal intervals: `mondrian="difficulty"` or a feature column on `OOSConformalRegressor` — conformal quantiles per (fold, bin) so coverage holds within each bin, estimator-agnostic; small cells fall back to non-Mondrian quantiles with a warning; composes with `normalize` and multi-alpha
+- CV+/jackknife+ intervals: `interval_method="cv_plus"` builds intervals from order statistics over all fold models' predictions and stored raw residuals (Barber et al. 2019, >= 1-2*alpha finite-sample guarantee) with no extra training; true jackknife+ via `cv="loo"` (cost-guarded)
+- Interval diagnostics: `coverage_curve` (coverage/width across an alpha grid) and `conditional_coverage` (per-bin coverage by prediction, difficulty, or any feature) returning plain DataFrames
+- Mondrian and CV+ state persist through `save_model`/`load_model`, including multi-alpha after loading; notebook 03 gains Mondrian, CV+, and diagnostics sections
+- Weighted Elkan-Noto PU method (`method="weighted"`): two-stage retrain on weighted unlabeled duplicates sharing IDs (leak-free duplicate-ID folds); best ranking, probabilities not post-calibrated (documented trade-off)
+- Venn-ABERS calibration (`calibration_method="venn-abers"`, binary): calibrated probability intervals via `predict_proba_interval` on `OOSCalibratedClassifier`, and c-CI-adjusted intervals on `OOSPUClassifier`
+- Conformal-PU prediction sets: `OOSPUClassifier.predict_set(X, alpha=...)` with an asymmetric honest guarantee — `P(1 in set | y=1) >= 1-alpha` under SCAR, `{0}` side best-effort; any alpha at predict time; supported by all PU methods
+- Persistence for the new PU state (weighted stage-1 propensity model, prediction-set calibration scores, Venn-ABERS calibrators); notebook 05 gains weighted-EN, Venn-ABERS, and prediction-set sections
+- `OOSConformalQuantileRegressor` — conformalized quantile regression (CQR): lower/upper quantile models fitted out-of-sample on shared folds, cross-conformal margins from the scores `max(q_lo - y, y - q_hi)` for adaptive intervals with the finite-sample coverage guarantee; automatic quantile configuration for scikit-learn gradient boosting, `QuantileRegressor`, LightGBM, XGBoost and CatBoost (also inside a `Pipeline`), explicit `lower_estimator`/`upper_estimator`, asymmetric variant (`symmetric=False`), any alpha at predict time
+- `OOSConformalClassifier` — conformal prediction sets for classification from out-of-sample probabilities: LAC, APS and RAPS scores, randomized variants, class-conditional (Mondrian) coverage via `mondrian="class"`; `predict_set` (membership matrix or label lists), `set_size`, `coverage`, any alpha at predict time
+- Both new conformal wrappers are supported as `OOSPipeline` final steps (new `OOSPipeline.predict_set` / `set_size`; `OOSPipeline.coverage` forwards `alpha`) and by `save_model` / `load_model`
+- Module-level `conformal_quantile` / `cross_conformal_quantiles` helpers in `_intervals` define the conformal quantile rule once for every conformal wrapper
+- Pickle-free persistence: `save_model(..., format="skops")` stores every estimator and wrapper state with skops instead of joblib (new optional extra `outofsample[skops]`, included in `all`). `load_model` detects the format from the metadata, refuses object types outside the skops defaults unless they are listed in `trusted=[...]` (`UntrustedTypesError`, raised before anything is deserialized), never opens `.joblib` files of a skops artifact, and refuses components saved with a different serializer. `get_untrusted_types` lists the types to review. The default format stays joblib and all existing artifacts load unchanged
+- `refresh(X, y, strategy=...)` on `OOSClassifier`, `OOSRegressor` and `OOSTransformer`: adds new rows and IDs without a full retrain while keeping the out-of-sample guarantee. `"append"` places new IDs in a new fold served by the previous general model and retrains only the general model; `"assign"` places new IDs in existing folds by a stable, process-independent hash of the ID (or group) and retrains only fold models whose training rows changed. Known IDs and groups keep their fold; unchanged models are detected with row fingerprints recorded at `fit` (persisted by `save_model`, together with the new `group_to_fold_` map); details of each call in `refresh_info_`. Composite wrappers raise `NotImplementedError`
+- Routing diagnostics: `routing_report(model, X)` reports how many prediction rows are scored by held-out fold models vs the general model (unseen IDs), per fold, without predicting; every wrapper records the same statistics for its most recent prediction call in `last_routing_` (`predict`, `predict_proba`, `decision_function`, `transform`; delegated by calibrated, conformal, CQR, conformal-set, PU and pipeline wrappers; recorded by the stacking estimators). Not persisted, cleared on refit
+- Distribution-shift diagnostics: `drift_report(X_reference, X_current)` returns per-feature PSI (with severity from the 0.1/0.25 thresholds), Kolmogorov-Smirnov or chi-square tests and missing-share changes; `classifier_two_sample_test` trains a domain classifier and reports its out-of-sample AUC, a Mann-Whitney p-value and, when the estimator exposes them, top feature importances. Both accept a fitted model to drop its ID/group columns
+- Nested cross-fitting in `OOSPipeline` (`nested="auto"` default, `True`, `False`): target-dependent transformer steps (e.g. `TargetEncoder`) are refitted per outer fold on the other folds, with inner cross-fitting producing the training features of downstream steps and of the final fold model, so no model on a training row's prediction path has seen its fold's targets. Unseen IDs keep the general chain. `nested=True` also nests undetectable `y`-optional supervised steps (e.g. `SelectKBest`). The per-fold chains (`fold_chains_`, `nested_from_`) persist through `save_model`/`load_model`; pipelines saved earlier still load
+
+### Fixed
+
+- Fold models trained on splits missing a rare class no longer crash `fit()` metrics or misalign `predict_proba` columns — probabilities are aligned to the full class set (zero-filled for classes the fold model never saw)
+- Per-sample fit params (e.g. `sample_weight`) are now sliced per fold instead of passed full-length (previously raised a shape error)
+- `cv_results_` is now accessible on `OOSCalibratedClassifier` and `OOSConformalRegressor` (and therefore on `OOSPipeline` with those as final steps)
+- `calibration_method="auto"` now selects the method by cross-validated Brier score instead of in-sample Brier (which nearly always over-selected isotonic)
+- `OOSTransformer` no longer crashes on sparse transformer output (e.g. `OneHotEncoder` default `sparse_output=True`); sparse outputs are densified
+- `random_state` is now respected for group-aware splits (`StratifiedGroupKFold` always; `GroupKFold` on scikit-learn >= 1.6)
+- `OOSTransformer.transform` (and therefore `OOSPipeline.predict`) now drops `group_col` like `fit` does; previously any transformer or pipeline fitted with `group_col` failed at predict time
+- The conformal residual predictor (`normalize=True`, `mondrian="difficulty"`) now reuses the point model's resolved folds and `group_col`: `cv="loo"` no longer crashes, and the group column is no longer used as a feature (string groups crashed) or split across folds
+- Refitting an estimator clears fitted state from the previous fit (e.g. a stale residual predictor reused by `mondrian="difficulty"`, `best_calibration_method_`, PU backend models after switching `method`)
+- `save_model`/`load_model` preserve `group_col` (loaded models previously failed on data containing the group column) and non-string ID types such as datetimes (previously stored as strings, so every training row of a loaded model was silently routed to the general model, i.e. scored in-sample); stale residual-predictor directories are removed when re-saving
+- Fold metrics use the fitted class set: `log_loss` no longer fails on folds missing a class, multiclass folds holding two labels are no longer scored as binary (which could invert `roc_auc`), and binary `f1`/`precision`/`recall` work with non-integer labels
+- Saved models record the kind of their training IDs; loaded models with tuple IDs no longer mistake them for numeric IDs (which made `predict` reject the training IDs under `strict=True`)
+
+### Changed
+
+- The ID→fold map is persisted as compressed npz arrays (`id_map.npz`) instead of being inlined into `metadata.json`; loading models saved with <= 1.0.0 still works
+- Eliminated redundant full-array copies of DataFrame inputs during fit/predict/transform (~2x lower peak memory for wide mixed-dtype frames)
+- `load_model` docstring documents the `joblib.load` trust model
+- CI now runs mypy and tests Python 3.10 and 3.13
+- **Behavior change:** new `strict=True` parameter on every wrapper, `OOSPipeline` and `predict_oos`. `fit` raises a `ValueError` when a custom CV splitter breaks out-of-sample routing (rows never held out, e.g. `TimeSeriesSplit`, or duplicate IDs split across folds) and when `scoring` names an unknown metric (previously skipped silently). `strict=False` downgrades both to a `UserWarning`
+- **Behavior change:** prediction IDs whose type cannot match the training IDs (e.g. string IDs for a model trained on integer IDs) raise a `ValueError` under `strict=True` instead of silently routing every row to the general model (in-sample for training rows); checked by all wrappers, PU backends, `SHAPWrapper.shap_values` and loaded models. Training IDs that mix types (e.g. int and str) are rejected at `fit` with a clear message instead of an internal `TypeError`
+- **Behavior change:** `OOSPipeline` cross-fits transformer steps that require the target (e.g. `TargetEncoder`) in a nested way by default, so they no longer leak held-out targets into the final model's training features (second-order leakage). Where nesting is not available (`nested=False`, an `OOSCalibratedClassifier`/`OOSConformalRegressor` final step, or a splitter that does not hold every row out exactly once) such steps raise under `strict=True` and warn with `strict=False`
+- `OOSPipeline` no longer mutates the step objects passed in `steps`; the final OOS wrapper is cloned before its fold configuration is applied
+- `calibration_cv=<int>`: a fold smaller than the sub-fold count is calibrated on the other folds' OOS data instead of on its own rows (previously in-sample)
+- `scoring` documentation now matches the implementation: dict values are metric names or metric functions `f(y_true, y_pred)`; sklearn scorer objects (which take `(estimator, X, y)` and previously failed with a per-fold warning) raise a clear `TypeError`
+- `OOSPUClassifier.prior_ci_` bootstrap samples are floored at the labeled fraction, like the point estimate `prior_` (the CI lower edge could fall below `mean(s)`, an impossible prior)
+- CV+ intervals select order statistics with an in-place partition (about 2x faster, lower peak memory, identical output)
+- pre-commit runs ruff and ruff-format, matching CI (black/isort hooks conflicted with `ruff format`)
+- **Behavior change:** conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals (previously capped at the largest residual, which silently voided the finite-sample coverage guarantee); `fit` warns when this happens. CV+ endpoints become `-inf`/`+inf` in the same situation
+- Calibration and conformal parameters (`calibration_cv`, `hybrid_cv_cal`, `conformal_cv`, `alpha`) are validated in `fit` instead of `__init__` (sklearn convention; `set_params` no longer bypasses validation, bools are rejected)
+- **Behavior change:** conformal margins are the exact conformal order statistic (the `ceil((n+1)(1-alpha))`-th smallest nonconformity score) instead of `np.quantile` linear interpolation at level `k/n`, which landed between the k-th and (k+1)-th scores. The coverage guarantee is unchanged; intervals are equal or slightly narrower (all `conformal_cv` modes, Mondrian cells and multi-alpha, and the CQR margins and conformal-classifier thresholds via the shared `conformal_quantile` helper)
+- **Behavior change:** `feature_names_in_` is only set when every feature column name is a string, following scikit-learn. Previously numpy input (and DataFrames with integer column labels) recorded positional labels such as `[1, 2]` as feature names; such models now have no `feature_names_in_`, `get_feature_names_out` returns scikit-learn style generated names (`x0`, `x1`, ...) for them, and `SHAPWrapper.feature_names` is `None`. Applies to all wrappers and to loaded models
+- Venn-ABERS intervals (`calibration_method="venn-abers"`, `predict_proba_interval`, PU Venn-ABERS) no longer refit two isotonic regressions per unique test score: the values are read off convex hulls of the calibration data's cumulative sum diagram with vectorized binary searches, O(n log n + U log² n) instead of O(U · n log n). 20k calibration rows × 20k test scores: about 90 s → 0.15 s, same output (pinned against the refitting definition, including ties); the slow-path warning above 10k unique scores is gone
+
+## 1.0.0 (2026-04-01)
+
+First stable release. Complete rewrite from v0.0.1.
+
+### Core
+
+- `OOSClassifier` / `OOSRegressor` — K-fold OOS wrappers with full sklearn protocol (BaseEstimator, ClassifierMixin/RegressorMixin, get_params/set_params, clone, GridSearchCV)
+- `OOSModel` — factory that auto-detects classifier vs regressor
+- `OOSTransformer` — OOS-safe feature preprocessing (e.g., target encoding, scaling)
+- `OOSPipeline` — chain transformers + estimator with guaranteed identical fold assignments via pre-computed splits
+- `predict_oos` — one-shot OOS predictions without keeping the fitted model
+- `save_model` / `load_model` — persistence to local filesystem
+
+### Calibration
+
+- `OOSCalibratedClassifier` — probability calibration with cross-calibration (no leakage)
+- Methods: `platt` (default), `beta`, `isotonic`, `temperature`, `auto` (picks best by Brier score)
+- Strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended
+- Multiclass support via one-vs-rest calibration with probability renormalization
+
+### Conformal Prediction
+
+- `OOSConformalRegressor` — distribution-free prediction intervals with finite-sample coverage guarantees
+- `normalize=True` — adaptive-width intervals via OOS residual prediction (ExtraTrees by default)
+- `symmetric=False` — independent upper/lower interval scaling for skewed errors
+- Strategies: `conformal_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for weighted pooling
+- `coverage()` and `interval_width()` for evaluation
+
+### Explainability
+
+- `SHAPWrapper` — fold-aware SHAP explanations (each sample explained by the model that held it out)
+- Supports TreeExplainer and KernelExplainer with automatic detection
+- Works with XGBoost, LightGBM, CatBoost, RandomForest
+
+### Data Handling
+
+- `group_col` parameter — group-aware fold splitting for panel/longitudinal data using GroupKFold or StratifiedGroupKFold
+- `stratified=True` default for classifiers (StratifiedKFold for binary/multiclass)
+- DataFrame preservation through training and prediction (feature names maintained)
+- Multi-output support via `MultiOutputClassifier` composition
+
+### Metrics
+
+- `scoring` parameter matching `sklearn.model_selection.cross_validate` interface
+- Default metrics: accuracy/balanced_accuracy/f1/precision/recall (classification), r2/MSE/MAE (regression)
+- Custom metrics via string, list, dict, or callable
+- Per-fold and overall metrics in `cv_results_`
+
+### Breaking Changes from v0.0.1
+
+- `HoldoutModel` renamed to `OOSClassifier` / `OOSRegressor`
+- `model` parameter renamed to `estimator` (sklearn convention)
+- `custom_metrics` replaced by `scoring` (sklearn scorer API)
+- `k` / `k_splits` removed (use `cv`)
+- `update()` / `partial_fit()` removed
+- S3 and ONNX support removed
+- Training data caching removed (reduced memory footprint)

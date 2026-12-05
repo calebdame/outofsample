@@ -1,0 +1,440 @@
+"""Conformalized quantile regression (CQR).
+
+Provides ``OOSConformalQuantileRegressor``, which fits out-of-sample
+lower and upper quantile models on shared folds and conformalizes their
+band with cross-conformal scores (Romano, Patterson & Candes, 2019).
+Intervals adapt to local noise through the quantile models while keeping
+the finite-sample marginal coverage guarantee of conformal prediction.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, MetaEstimatorMixin, RegressorMixin, clone
+from sklearn.utils.validation import check_is_fitted
+
+from ._estimators import OOSRegressor, _OOSBase
+from ._intervals import cross_conformal_quantiles
+from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
+
+
+def _quantile_params(estimator: Any, quantile: float, quantile_param: str | None) -> dict:
+    """Parameters that turn ``estimator`` into a ``quantile`` regressor.
+
+    Args:
+        estimator: A regressor (or an sklearn ``Pipeline`` ending in one).
+        quantile: Target quantile level in (0, 1).
+        quantile_param: Explicit parameter name to set, or ``None``/``"auto"``
+            to detect the estimator family.
+
+    Returns:
+        Keyword arguments for ``set_params``.
+
+    Raises:
+        ValueError: If the estimator family is not recognized.
+    """
+    if quantile_param not in (None, "auto"):
+        return {quantile_param: quantile}
+
+    prefix = ""
+    inner = estimator
+    steps = getattr(estimator, "steps", None)
+    if isinstance(steps, list) and steps:
+        # sklearn Pipeline: configure the final step
+        prefix = f"{steps[-1][0]}__"
+        inner = steps[-1][1]
+
+    name = type(inner).__name__
+    params: dict[str, Any]
+    if name == "GradientBoostingRegressor":
+        params = {"loss": "quantile", "alpha": quantile}
+    elif name == "HistGradientBoostingRegressor":
+        params = {"loss": "quantile", "quantile": quantile}
+    elif name == "QuantileRegressor":
+        params = {"quantile": quantile}
+    elif name == "LGBMRegressor":
+        params = {"objective": "quantile", "alpha": quantile}
+    elif name == "XGBRegressor":
+        params = {"objective": "reg:quantileerror", "quantile_alpha": quantile}
+    elif name == "CatBoostRegressor":
+        params = {"loss_function": f"Quantile:alpha={quantile}"}
+    else:
+        raise ValueError(
+            f"Cannot configure {name} for quantile regression automatically. Pass "
+            "quantile_param (the name of its quantile-level parameter, with the "
+            "quantile loss already selected) or explicit lower_estimator and "
+            "upper_estimator."
+        )
+    return {prefix + k: v for k, v in params.items()}
+
+
+class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
+    """Conformalized quantile regression with out-of-sample quantile models.
+
+    Fits a lower (``alpha/2``) and an upper (``1 - alpha/2``) quantile
+    regressor as out-of-sample wrappers on identical folds. The OOS
+    nonconformity score of a training row is
+    ``E = max(q_lo(x) - y, y - q_hi(x))`` and the interval for a new row is
+    ``[q_lo(x) - Q, q_hi(x) + Q]``, where ``Q`` is the conformal quantile of
+    the scores. Widths follow the quantile models (wider where the data is
+    noisier), and coverage is guaranteed like any split/cross-conformal
+    method.
+
+    Routing follows the package's out-of-sample rule: training IDs use the
+    quantile models of the fold that held them out and a ``Q`` computed
+    from the other folds' scores (cross-conformal); unseen IDs use the
+    general quantile models and ``Q`` from all scores. As elsewhere, ``Q``
+    is infinite when a calibration set has fewer than ``1/alpha - 1``
+    scores.
+
+    Args:
+        estimator: A quantile-capable regressor, cloned for the lower and
+            upper quantile. Recognized automatically:
+            ``GradientBoostingRegressor``, ``HistGradientBoostingRegressor``,
+            ``QuantileRegressor``, LightGBM ``LGBMRegressor``, XGBoost
+            ``XGBRegressor`` and CatBoost ``CatBoostRegressor`` (also as the
+            last step of an sklearn ``Pipeline``). Ignored when both
+            ``lower_estimator`` and ``upper_estimator`` are given.
+        id_col: Column name or index for unique identifiers.
+        cv: Number of folds or a scikit-learn CV splitter.
+        random_state: Seed for fold splitting.
+        verbose: Verbosity level.
+        scoring: Metrics computed on the OOS folds of the quantile models.
+        alpha: Miscoverage rate. Default 0.1 gives 90% intervals; the
+            quantile models target ``alpha/2`` and ``1 - alpha/2``.
+        quantile_param: ``"auto"`` (default) detects how to set the quantile
+            level from the estimator class. Otherwise the name of the
+            parameter to set to the quantile level (the estimator must
+            already use a quantile loss).
+        lower_estimator: Explicit, already configured lower-quantile
+            regressor (overrides ``estimator`` together with
+            ``upper_estimator``).
+        upper_estimator: Explicit, already configured upper-quantile
+            regressor.
+        symmetric: If True (default), one score ``max(q_lo - y, y - q_hi)``
+            widens or shrinks both ends by the same ``Q``. If False, the two
+            one-sided scores are conformalized separately at ``alpha/2``
+            each (asymmetric CQR; slightly wider, but each tail is
+            controlled on its own).
+        group_col: Column for group-aware fold splitting.
+        strict: Raise instead of warn when the out-of-sample guarantee would
+            be silently broken (see ``OOSRegressor``).
+
+    Attributes:
+        lower_regressor_: Fitted OOS wrapper of the lower quantile model.
+        upper_regressor_: Fitted OOS wrapper of the upper quantile model.
+        conformal_scores_: OOS nonconformity scores (symmetric mode), or
+            ``None``.
+        quantiles_: Per-fold conformal margins (symmetric mode).
+        general_quantile_: Margin for unseen IDs (symmetric mode).
+        n_features_in_: Number of features.
+        feature_names_in_: Feature names (DataFrame input only).
+
+    Note:
+        ``predict_interval`` accepts any ``alpha`` at predict time: the
+        margin is recomputed from the stored scores, so the coverage
+        guarantee holds for that alpha. The quantile models themselves stay
+        at the fitted levels, so intervals for an alpha far from the fitted
+        one are valid but less efficient (refit for the best widths).
+
+    Examples:
+        >>> from outofsample import OOSConformalQuantileRegressor
+        >>> from sklearn.ensemble import HistGradientBoostingRegressor
+        >>> model = OOSConformalQuantileRegressor(
+        ...     HistGradientBoostingRegressor(), id_col="id", cv=5, alpha=0.1
+        ... )
+        >>> model.fit(X, y)
+        >>> intervals = model.predict_interval(X)  # (n, 2): [lower, upper]
+    """
+
+    def __init__(
+        self,
+        estimator: Any = None,
+        *,
+        id_col: str | int | None = "id",
+        cv: int | Any = 5,
+        random_state: int | None = None,
+        verbose: int = 0,
+        scoring: str | list[str] | dict[str, Any] | None = None,
+        alpha: float = 0.1,
+        quantile_param: str | None = "auto",
+        lower_estimator: Any = None,
+        upper_estimator: Any = None,
+        symmetric: bool = True,
+        group_col: str | None = None,
+        strict: bool = True,
+    ) -> None:
+        """Initialize the CQR wrapper. See the class docstring for arguments."""
+        self.estimator = estimator
+        self.id_col = id_col
+        self.cv = cv
+        self.random_state = random_state
+        self.verbose = verbose
+        self.scoring = scoring
+        self.alpha = alpha
+        self.quantile_param = quantile_param
+        self.lower_estimator = lower_estimator
+        self.upper_estimator = upper_estimator
+        self.symmetric = symmetric
+        self.group_col = group_col
+        self.strict = strict
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return hasattr(self, "upper_regressor_") and self.upper_regressor_.__sklearn_is_fitted__()
+
+    @property
+    def cv_results_(self) -> dict[str, Any]:
+        """Fold metrics of the lower and upper quantile models."""
+        check_is_fitted(self)
+        return {
+            "lower": self.lower_regressor_.cv_results_,
+            "upper": self.upper_regressor_.cv_results_,
+        }
+
+    @property
+    def id_to_fold_(self) -> dict[Any, int]:
+        """ID-to-fold mapping shared by both quantile models."""
+        check_is_fitted(self)
+        return self.lower_regressor_.id_to_fold_
+
+    @property
+    def last_routing_(self) -> dict[str, Any]:
+        """Routing statistics of the most recent prediction call.
+
+        Both quantile models share folds and route identically, so this
+        delegates to the lower one (see ``OOSClassifier.last_routing_``).
+        """
+        check_is_fitted(self)
+        return self.lower_regressor_.last_routing_
+
+    def _quantile_estimators(self) -> tuple[Any, Any]:
+        """Resolve the (unfitted) lower and upper quantile estimators."""
+        if self.lower_estimator is not None or self.upper_estimator is not None:
+            if self.lower_estimator is None or self.upper_estimator is None:
+                raise ValueError("lower_estimator and upper_estimator must be given together")
+            return clone(self.lower_estimator), clone(self.upper_estimator)
+        if self.estimator is None:
+            raise ValueError("estimator is required unless lower/upper estimators are given")
+        lo, hi = self.alpha / 2, 1 - self.alpha / 2
+        lower = clone(self.estimator).set_params(
+            **_quantile_params(self.estimator, lo, self.quantile_param)
+        )
+        upper = clone(self.estimator).set_params(
+            **_quantile_params(self.estimator, hi, self.quantile_param)
+        )
+        return lower, upper
+
+    def refresh(self, X: Any, y: Any = None, **kwargs: Any) -> None:
+        """Not supported: call ``fit`` on the full updated data instead.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        from ._refresh import refresh_unsupported
+
+        refresh_unsupported(self)
+
+    def fit(
+        self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any
+    ) -> OOSConformalQuantileRegressor:
+        """Fit both quantile models on shared folds and compute the margins.
+
+        Args:
+            X: Training data, optionally containing the ID column.
+            y: Target values.
+            ids: Explicit ID array when X does not contain an ID column.
+            **fit_params: Passed to both quantile models' ``fit``.
+
+        Returns:
+            self
+        """
+        if isinstance(self.alpha, bool) or not 0 < self.alpha < 1:
+            raise ValueError(f"alpha must be in (0, 1), got {self.alpha}")
+        reset_fitted_state(self)
+        lower_est, upper_est = self._quantile_estimators()
+
+        # Resolve the folds once so both quantile models share them exactly
+        from ._convenience import _FixedSplitter
+
+        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        y_arr = validate_target(y)
+        groups = None
+        if self.group_col is not None:
+            if not (isinstance(X_features, pd.DataFrame) and self.group_col in X_features):
+                raise ValueError(f"group_col '{self.group_col}' not found in X.")
+            groups = X_features[self.group_col].to_numpy()
+        temp = _OOSBase(
+            estimator=lower_est,
+            cv=self.cv,
+            random_state=self.random_state,
+            group_col=self.group_col,
+            strict=self.strict,
+        )
+        splitter, split_groups = temp._get_splitter(X_features, y_arr, id_array, groups)
+        if split_groups is not None:
+            splits = list(splitter.split(X_features, y_arr, groups=split_groups))
+        else:
+            splits = list(splitter.split(X_features, y_arr))
+        fixed_cv = _FixedSplitter(splits)
+
+        common: dict[str, Any] = {
+            "id_col": self.id_col,
+            "cv": fixed_cv,
+            "random_state": self.random_state,
+            "verbose": self.verbose,
+            "scoring": self.scoring,
+            "group_col": self.group_col,
+            "strict": self.strict,
+        }
+        self.lower_regressor_ = OOSRegressor(estimator=lower_est, **common)
+        self.lower_regressor_.fit(X, y, ids=ids, **fit_params)
+        self.upper_regressor_ = OOSRegressor(estimator=upper_est, **common)
+        self.upper_regressor_.fit(X, y, ids=ids, **fit_params)
+
+        self.n_features_in_ = self.lower_regressor_.n_features_in_
+        if hasattr(self.lower_regressor_, "feature_names_in_"):
+            self.feature_names_in_ = self.lower_regressor_.feature_names_in_
+
+        # OOS scores in fold-concatenated order (identical for both models)
+        oos_index = np.concatenate(self.lower_regressor_.oos_index_)
+        lo_oos = self.lower_regressor_.get_oos_predictions()
+        hi_oos = self.upper_regressor_.get_oos_predictions()
+        y_oos = np.asarray(y_arr[oos_index], dtype=float)
+        lower_scores = lo_oos["predictions"] - y_oos
+        upper_scores = y_oos - hi_oos["predictions"]
+        self._score_fold_indices_ = lo_oos["fold_indices"]
+        self.lower_scores_ = lower_scores
+        self.upper_scores_ = upper_scores
+        self.conformal_scores_ = np.maximum(lower_scores, upper_scores) if self.symmetric else None
+
+        margins = self._fold_margins(self.alpha)
+        if self.symmetric:
+            self.quantiles_, self.general_quantile_ = margins[0]
+        else:
+            (self.lower_quantiles_, self.general_lower_quantile_) = margins[0]
+            (self.upper_quantiles_, self.general_upper_quantile_) = margins[1]
+        finite = all(np.all(np.isfinite(q)) and np.isfinite(g) for q, g in margins)
+        if not finite:
+            warnings.warn(
+                "Some conformal calibration sets have too few scores for a finite "
+                f"margin at alpha={self.alpha}; the affected intervals are infinite. "
+                "Use a larger alpha or more data.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
+
+    def _fold_margins(self, alpha: float) -> list[tuple[np.ndarray, float]]:
+        """Per-fold and general margins: one pair (symmetric) or lower/upper pairs."""
+        folds = self._score_fold_indices_
+        n_folds = len(self.lower_regressor_.models_)
+        if self.symmetric:
+            assert self.conformal_scores_ is not None
+            return [cross_conformal_quantiles(self.conformal_scores_, folds, n_folds, alpha)]
+        return [
+            cross_conformal_quantiles(self.lower_scores_, folds, n_folds, alpha / 2),
+            cross_conformal_quantiles(self.upper_scores_, folds, n_folds, alpha / 2),
+        ]
+
+    def predict_interval(
+        self, X: Any, *, ids: Any | None = None, alpha: float | None = None
+    ) -> np.ndarray:
+        """Predict conformalized quantile intervals.
+
+        Args:
+            X: Input data.
+            ids: Explicit ID array.
+            alpha: Override miscoverage rate for this call (see the class
+                note on efficiency). None uses the fitted alpha.
+
+        Returns:
+            Array of shape ``(n_samples, 2)`` with columns [lower, upper].
+        """
+        check_is_fitted(self)
+        if alpha is not None and (isinstance(alpha, bool) or not 0 < alpha < 1):
+            raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+        q_lo = self.lower_regressor_.predict(X, ids=ids)
+        q_hi = self.upper_regressor_.predict(X, ids=ids)
+        _X, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+
+        if alpha is None or alpha == self.alpha:
+            if self.symmetric:
+                margins = [(self.quantiles_, self.general_quantile_)]
+            else:
+                margins = [
+                    (self.lower_quantiles_, self.general_lower_quantile_),
+                    (self.upper_quantiles_, self.general_upper_quantile_),
+                ]
+        else:
+            margins = self._fold_margins(alpha)
+
+        id_to_fold = self.lower_regressor_.id_to_fold_
+        folds = np.array([id_to_fold.get(id_, -1) for id_ in id_array], dtype=int)
+
+        def _route(per_fold: np.ndarray, general: float) -> np.ndarray:
+            table = np.append(np.asarray(per_fold, dtype=float), general)
+            return table[folds]  # fold -1 indexes the appended general margin
+
+        m_lo = _route(*margins[0])
+        m_hi = m_lo if self.symmetric else _route(*margins[1])
+        lower = q_lo - m_lo
+        upper = q_hi + m_hi
+        # Crossing quantile models with a negative margin can invert the band
+        crossed = lower > upper
+        if np.any(crossed):
+            mid = (lower[crossed] + upper[crossed]) / 2
+            lower[crossed] = mid
+            upper[crossed] = mid
+        return np.column_stack([lower, upper])
+
+    def predict(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
+        """Midpoint of the conformalized interval (CQR has no point model).
+
+        Args:
+            X: Input data.
+            ids: Explicit ID array.
+
+        Returns:
+            Array of shape ``(n_samples,)``.
+        """
+        intervals = self.predict_interval(X, ids=ids)
+        with np.errstate(invalid="ignore"):
+            return intervals.mean(axis=1)
+
+    def coverage(
+        self, X: Any, y: Any, *, ids: Any | None = None, alpha: float | None = None
+    ) -> float:
+        """Fraction of samples whose target falls inside its interval.
+
+        Args:
+            X: Input data.
+            y: True targets.
+            ids: Explicit ID array.
+            alpha: Override miscoverage rate.
+
+        Returns:
+            Empirical coverage in [0, 1].
+        """
+        intervals = self.predict_interval(X, ids=ids, alpha=alpha)
+        y_arr = validate_target(y)
+        return float(np.mean((y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])))
+
+    def interval_width(
+        self, X: Any, *, ids: Any | None = None, alpha: float | None = None
+    ) -> np.ndarray:
+        """Width of each prediction interval.
+
+        Args:
+            X: Input data.
+            ids: Explicit ID array.
+            alpha: Override miscoverage rate.
+
+        Returns:
+            1-D array of widths.
+        """
+        intervals = self.predict_interval(X, ids=ids, alpha=alpha)
+        return intervals[:, 1] - intervals[:, 0]

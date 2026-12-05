@@ -1,0 +1,17 @@
+# Mirrors the CI lint job (ruff format + ruff check, line length 100 from
+# pyproject.toml). black/isort are intentionally absent: their defaults
+# (88 columns, isort's non-black profile) conflict with ruff format.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: pytest
+        name: pytest
+        entry: pytest
+        language: system
+        pass_filenames: false
