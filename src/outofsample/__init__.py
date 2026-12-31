@@ -19,6 +19,7 @@ from ._repeated import OOSRepeated
 from ._search import OOSSearch
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
 from ._suspicious import suspicious_rows
+from ._threshold import OOSThresholdClassifier
 from ._time import TimeFolds
 from ._transformer import OOSTransformer
 
@@ -38,6 +39,7 @@ __all__ = [
     "OOSSearch",
     "OOSStackingClassifier",
     "OOSStackingRegressor",
+    "OOSThresholdClassifier",
     "OOSTransformer",
     "SHAPWrapper",
     "TimeFolds",

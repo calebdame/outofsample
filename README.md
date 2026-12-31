@@ -583,6 +583,39 @@ Every finding has a severity, the evidence and an advice (`report.findings`, `re
 
 Method, evaluation on public data and limits: [docs/leak-check.md](docs/leak-check.md).
 
+## Best Cutoff
+
+`OOSThresholdClassifier` chooses the decision cutoff of a binary classifier from out-of-sample scores: for a metric, a metric under a constraint, or a gain per outcome. It is the counterpart of scikit-learn's `TunedThresholdClassifierCV` and keeps its names (`scoring`, `response_method`, `best_threshold_`, `best_score_`).
+
+```python
+from outofsample import OOSThresholdClassifier
+
+model = OOSThresholdClassifier(RandomForestClassifier(), scoring="f1", id_col="id", cv=5)
+model.fit(X, y)
+
+model.best_threshold_            # predict() returns the positive class from this score on
+model.best_score_                # F1 with the cutoff of every fold chosen on the other folds
+model.best_score_interval_       # 95% interval for F1 on new data
+model.best_threshold_interval_   # how much the cutoff moves under resampling
+model.predict(X)                 # out-of-sample scores, cut at best_threshold_
+
+# the most precise cutoff that still finds 80% of the positives
+OOSThresholdClassifier(clf, scoring="precision", constraint=("recall", 0.8))
+# a missed positive costs 100, a false alarm 5, a hit earns 50
+OOSThresholdClassifier(clf, scoring={"tp": 50, "fp": -5, "fn": -100})
+```
+
+| Parameter | Description |
+|---|---|
+| `scoring` | `"balanced_accuracy"` (default), `"f1"`, `"accuracy"`, `"precision"`, `"recall"`, or a dict of gains for `"tp"`, `"fp"`, `"fn"`, `"tn"` |
+| `constraint` | `(metric, minimum)`, for example `("recall", 0.8)` |
+| `pos_label` | The positive class (default: `classes_[1]`) |
+| `response_method` | `"auto"`, `"predict_proba"` or `"decision_function"` |
+| `n_resamples` | Bootstrap resamples of the out-of-sample scores, for the cutoff and the intervals (`0`: best cutoff of the scores as they are, no intervals) |
+| `confidence_level` | Level of the two intervals (default 0.95) |
+
+A cutoff that is chosen and scored on the same scores looks better than it is (`optimistic_score_`). `best_score_` is measured with cutoffs chosen without the fold they are applied to, and the interval scores each resampled cutoff only on rows it was not chosen on. A constraint holds on the training scores; on new data it holds on average, not for sure: with a minimum recall of 0.8, the recall on new data was 0.81 on average and below 0.8 in 26 to 42% of the test runs. [docs/best-cutoff.md](docs/best-cutoff.md) has the measurements behind the defaults, the comparison with scikit-learn and the limits.
+
 ## API Reference
 
 ### Classes
@@ -597,6 +630,7 @@ Method, evaluation on public data and limits: [docs/leak-check.md](docs/leak-che
 | `OOSConformalQuantileRegressor` | Conformalized quantile regression (adaptive intervals) |
 | `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
 | `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
+| `OOSThresholdClassifier` | Decision cutoff chosen from out-of-sample scores, with an honest value and intervals |
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
 | `OOSRepeated` | Average of several fold splits, with the spread between them |
 | `OOSSearch` | Grid or random search inside every fold, with an honest score |
