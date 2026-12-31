@@ -8,6 +8,7 @@
 - `OOSPipeline` keeps the time zone of ID and group columns between steps
 - Datetime IDs with sub-microsecond parts and time-zone-aware datetime IDs can be saved with `format="skops"` without listing extra trusted types
 - The default estimator of `classifier_two_sample_test` works on scikit-learn 1.2 and 1.3, the oldest supported versions
+- `OOSCalibratedClassifier` encodes binary labels before fitting the calibrators. With labels other than 0/1 the isotonic, temperature and Venn-ABERS methods returned wrong values (for labels 1/2 even "probabilities" above 1) or crashed (string labels), and `calibration_method="auto"` always fell back to Platt scaling for string labels
 
 ### Changed
 
