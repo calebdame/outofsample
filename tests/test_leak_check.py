@@ -9,6 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 from sklearn.base import clone
 from sklearn.compose import make_column_transformer
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_iris, load_wine
@@ -644,3 +645,20 @@ def test_invalid_arguments():
 
     with pytest.raises(TypeError, match="OOSTransformer"):
         leak_check(OOSTransformer(StandardScaler(), id_col=None), X, y)
+
+
+def test_p_value_counts_both_looks():
+    """The test may look a second time with more runs, so every p-value is doubled."""
+    X, y = _base(200)
+    X["g"] = np.repeat(np.arange(50), 4)
+    report = leak_check(
+        LogisticRegression(), X, y, group_col="g", checks=["groups"], n_permutations=20
+    )
+    (finding,) = report.findings
+    reference = np.array(finding.evidence["reference_scores"])
+    r = len(reference)
+    n_scores = 1 if r == 20 else 3  # after the second look
+    spread = reference.std(ddof=1) * np.sqrt(1 / n_scores + 1 / r)
+    t = (reference.mean() - finding.evidence["score_whole_units"]) / spread
+    assert finding.p_value == pytest.approx(min(1, 2 * stats.t.sf(t, r - 1)))
+    assert 0.001 < finding.p_value < 1

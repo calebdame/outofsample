@@ -286,7 +286,8 @@ class OOSConformalRegressor(
 
         Args:
             estimator: Any sklearn-compatible regressor.
-            id_col: Column name, index, or None for row indices.
+            id_col: Column name, index, or None to recognize rows by
+                their content.
             cv: Number of OOS folds or sklearn CV splitter.
             random_state: Seed for splitting.
             verbose: 0 = silent, 1 = progress bar.
@@ -658,6 +659,7 @@ class OOSConformalRegressor(
         # recomputation at predict time
         self._subfold_train_pos_: list[list[np.ndarray]] = []
 
+        fewest_units = len(oos_units)
         for fold_i in range(n_folds):
             fold_mask = fold_indices == fold_i
             fold_positions = np.where(fold_mask)[0]
@@ -682,11 +684,21 @@ class OOSConformalRegressor(
                 q = self._conformal_quantile(abs_residuals[train_pos])
                 sub_data.append((q, test_pos))
                 fold_train_pos.append(train_pos)
+                fewest_units = min(fewest_units, len(np.unique(oos_units[train_pos])))
                 codes[test_pos] += sub_j
 
             self._fold_quantile_data_.append(sub_data)
             self._subfold_train_pos_.append(fold_train_pos)
 
+        repeated = len(np.unique(oos_units)) < len(oos_units)
+        if repeated and fewest_units < 1 / self.alpha - 1:
+            warnings.warn(
+                f"Some margins of conformal_cv={cv_cal} rest on the rows of {fewest_units} IDs or "
+                "groups. Errors within a group are alike, so the intervals of training rows can "
+                "cover too little. Use conformal_cv='cross'.",
+                UserWarning,
+                stacklevel=3,
+            )
         record_subfolds(self, oos_ids, oos_groups, codes, cv_cal)
         self._conformal_mode_ = "cv_calibrate"
 

@@ -447,10 +447,11 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         rng = check_random_state(self.random_state)
         _, unit = np.unique(unit, return_inverse=True)
         n_units = unit.max() + 1
-        weights = [
-            rng.multinomial(n_units, np.full(n_units, 1 / n_units))[unit].astype(float)
-            for _ in range(int(self.n_resamples))
-        ]
+        weights = []
+        for _ in range(int(self.n_resamples)):
+            drawn = rng.multinomial(n_units, np.full(n_units, 1 / n_units))
+            # One byte per row and resample: how often a unit was drawn is a small number
+            weights.append(drawn.astype(np.min_scalar_type(int(drawn.max())))[unit])
 
         def choose(keep: np.ndarray | None = None) -> tuple[float, np.ndarray]:
             """Cutoff from the rows in ``keep``, and the cutoff of every resample."""

@@ -269,7 +269,8 @@ class TestEveryWrapper:
             loaded = joblib.load(tmp_path / "m")
         else:
             save_model(model, tmp_path, format=fmt)
-            loaded = load_model(tmp_path, trusted=get_untrusted_types(tmp_path))
+            trusted = get_untrusted_types(tmp_path) if fmt == "skops" else None
+            loaded = load_model(tmp_path, trusted=trusted)
         method = WRAPPERS[name][1]
         np.testing.assert_array_equal(
             np.asarray(getattr(loaded, method)(both), dtype=float), score(both)

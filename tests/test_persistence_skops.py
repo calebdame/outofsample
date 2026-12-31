@@ -145,10 +145,26 @@ class TestSkopsFormat:
         assert get_untrusted_types(tmp_path) == []
         assert load_model(tmp_path).id_to_fold_ == model.id_to_fold_
 
-    def test_get_untrusted_types_empty_for_joblib(self, tmp_path, binary_clf_small):
+    def test_joblib_is_refused_on_the_safe_path(self, tmp_path, binary_clf_small, no_pickle_loads):
+        """The file says which serializer it needs, so the caller must be able to refuse."""
         model, _X = _fitted(binary_clf_small)
         save_model(model, tmp_path)
-        assert get_untrusted_types(tmp_path) == []
+        with pytest.raises(ValueError, match="cannot be inspected"):
+            get_untrusted_types(tmp_path)
+        for kwargs in ({"trusted": []}, {"trusted": ["a.B"]}, {"format": "skops"}):
+            with pytest.raises(ValueError, match="can run any code"):
+                load_model(tmp_path, **kwargs)
+        with pytest.raises(ValueError, match="format must be one of"):
+            load_model(tmp_path, format="pickle")
+
+    def test_demanded_format(self, tmp_path, binary_clf_small):
+        model, X = _fitted(binary_clf_small)
+        for fmt, other in (("joblib", "skops"), ("skops", "joblib")):
+            save_model(model, tmp_path / fmt, format=fmt)
+            loaded = load_model(tmp_path / fmt, format=fmt)
+            np.testing.assert_array_equal(loaded.predict(X), model.predict(X))
+            with pytest.raises(ValueError, match=f"format='{fmt}', not '{other}'"):
+                load_model(tmp_path / fmt, format=other)
 
     def test_planted_pickle_is_never_loaded(self, tmp_path, binary_clf_small, no_pickle_loads):
         model, X = _fitted(binary_clf_small)

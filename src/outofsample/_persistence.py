@@ -158,6 +158,11 @@ _CONFORMAL_RESIDUAL_PREDICTORS = (
 
 SERIALIZERS = ("joblib", "skops")
 
+_PICKLE_WARNING = (
+    "A joblib file is a pickle: it cannot be inspected, and loading it can run any code. Load it "
+    "without trusted= and format= only if you trust its source."
+)
+
 # Types trusted for skops artifacts without being listed by the caller, on
 # top of the numpy / scipy / scikit-learn types skops trusts by default.
 # Loading them never runs code beyond plain attribute restoration.
@@ -318,6 +323,7 @@ def load_model(
     name: str | None = None,
     version: str | None = None,
     trusted: Iterable[str] | None = None,
+    format: str | None = None,
 ) -> Any:
     """Load an OOS model from the local filesystem.
 
@@ -326,7 +332,8 @@ def load_model(
     The loaded model can immediately predict without retraining, but OOS
     predictions from the original ``fit()`` are not available.
 
-    The serializer is read from the artifact's metadata.
+    The serializer is read from the artifact's metadata. A file from somebody
+    else can say ``joblib``, so demand ``format="skops"`` for such files.
 
     Warning:
         Artifacts saved with ``format="joblib"`` (the default, and every
@@ -346,7 +353,11 @@ def load_model(
         trusted: Fully qualified type names (e.g.
             ``["xgboost.sklearn.XGBClassifier"]``) to accept when loading a
             skops artifact. The error raised for untrusted types lists the
-            exact names. Ignored for joblib artifacts.
+            exact names. With ``trusted``, also an empty list, a joblib
+            artifact is refused.
+        format: ``"skops"`` or ``"joblib"`` to refuse an artifact of the other
+            kind before anything is loaded. None accepts both, but only
+            skops with ``trusted``.
 
     Returns:
         The fitted OOS model.
@@ -356,11 +367,21 @@ def load_model(
         ValueError: If multiple models exist and name/version are ambiguous.
         UntrustedTypesError: If a skops artifact contains types that are
             neither trusted by default nor listed in ``trusted``.
+        ValueError: If the artifact has another format than demanded.
     """
+    if format not in (None, *SERIALIZERS):
+        raise ValueError(f"format must be one of {SERIALIZERS} or None, got {format!r}")
     base = _resolve_artifact_dir(path, name, version)
     if isinstance(trusted, str):
         trusted = [trusted]
-    store = _Store(_read_serializer(base), trusted or ())
+    serializer = _read_serializer(base)
+    demanded = "skops" if format is None and trusted is not None else format
+    if demanded not in (None, serializer):
+        raise ValueError(
+            f"The model at {base} was saved with format={serializer!r}, not {demanded!r}. "
+            + (_PICKLE_WARNING if serializer == "joblib" else "")
+        )
+    store = _Store(serializer, trusted or ())
     if store.serializer == "skops":
         _check_trust(base, store.trusted)
     return _load_any(base, store)
@@ -385,12 +406,15 @@ def get_untrusted_types(
 
     Returns:
         Sorted fully qualified type names to pass as ``trusted`` to
-        ``load_model``; empty for joblib artifacts, which are pickles and
-        cannot be inspected this way.
+        ``load_model``.
+
+    Raises:
+        ValueError: If the artifact was saved with ``format="joblib"``. That is
+            a pickle, which cannot be inspected and can run code when loaded.
     """
     base = _resolve_artifact_dir(path, name, version)
     if _read_serializer(base) != "skops":
-        return []
+        raise ValueError(f"The model at {base} was saved with format='joblib'. {_PICKLE_WARNING}")
     return _untrusted_types_in(base)
 
 
@@ -574,6 +598,11 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
                 stacklevel=4,
             )
 
+    id_source = getattr(model, "_id_source_", None)
+    if id_source and id_source.get("look_alikes"):
+        np.savez_compressed(save_dir / "look_alikes.npz", **id_source["look_alikes"])
+        id_source = {k: v for k, v in id_source.items() if k != "look_alikes"}
+
     meta: dict[str, Any] = {
         "scoring": model.scoring if names_only else None,
         "new_rows": model.new_rows,
@@ -588,7 +617,8 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
         "n_folds": len(model.models_),
         "serializer": store.serializer,
         "id_kind": fitted_id_kind(model) if model.id_to_fold_ else None,
-        "id_source": getattr(model, "_id_source_", None),
+        "id_source": id_source,
+        "cv_results": _json_floats(model.cv_results_),
         "environment": _environment_metadata(),
     }
     if hasattr(model, "feature_names_in_"):
@@ -643,6 +673,15 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     # General model
     if model.general_model_ is not None:
         store.dump(model.general_model_, save_dir, "general_model")
+
+
+def _json_floats(results: dict[str, Any]) -> dict[str, Any]:
+    """``cv_results_`` with plain Python floats."""
+
+    def plain(scores: dict[str, Any]) -> dict[str, float]:
+        return {str(name): float(value) for name, value in scores.items()}
+
+    return {"overall": plain(results["overall"]), "folds": [plain(f) for f in results["folds"]]}
 
 
 def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
@@ -732,6 +771,13 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
         obj._id_kind_ = meta["id_kind"]
     if meta.get("id_source"):
         obj._id_source_ = meta["id_source"]
+        if (base / "look_alikes.npz").exists():
+            with np.load(base / "look_alikes.npz", allow_pickle=False) as data:
+                obj._id_source_["look_alikes"] = {
+                    "precision": int(data["precision"]),
+                    "keys": data["keys"],
+                    "chance": float(data["chance"]),
+                }
     migrate_fitted_state(obj)
 
     if store.exists(base, "time_plan"):
@@ -767,7 +813,10 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     obj.oos_ids_ = None
     obj.oos_index_ = None
     obj.train_ids_ = None
-    obj.cv_results_ = {"overall": {}, "folds": [{} for _ in range(n_folds)]}
+    obj.cv_results_ = meta.get("cv_results") or {
+        "overall": {},
+        "folds": [{} for _ in range(n_folds)],
+    }
     obj.cv_strategy_ = None
 
     return obj

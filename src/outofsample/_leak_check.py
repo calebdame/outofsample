@@ -295,9 +295,7 @@ def _has_scores(estimator: Any) -> bool:
     return hasattr(estimator, "predict_proba") or hasattr(estimator, "decision_function")
 
 
-def _resolve_metric(
-    scoring: Any, estimator: Any, classes: np.ndarray | None, strict_names: bool = True
-) -> _Metric:
+def _resolve_metric(scoring: Any, estimator: Any, classes: np.ndarray | None) -> _Metric:
     table = _REGRESSOR_METRICS if classes is None else _CLASSIFIER_METRICS
     if scoring is None:
         if classes is None:

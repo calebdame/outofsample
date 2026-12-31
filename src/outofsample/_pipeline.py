@@ -12,7 +12,7 @@ from sklearn.utils.metaestimators import _BaseComposition
 from ._facade import DelegatingWrapper, build_wrapper, shared_parameters
 from ._removed import ExplainsRemovedParameters, refuse_parameters
 from ._routing import migrate_pipeline_state
-from ._rows import fit_rows, with_group_column
+from ._rows import content_as_ids, fit_rows, with_group_column
 from ._sklearn import add_new_parameters, merge_sample_weight
 
 
@@ -208,7 +208,8 @@ class OOSPipeline(ExplainsRemovedParameters, DelegatingWrapper, _BaseComposition
         # The steps see features only, whatever the position of the ID column
         rows = fit_rows(self, X, ids)
         final = self._build_final_estimator(len(rows.ids))
-        final.fit(with_group_column(self, rows.features, rows), y, ids=rows.ids, **fit_params)
+        with content_as_ids(rows):
+            final.fit(with_group_column(self, rows.features, rows), y, ids=rows.ids, **fit_params)
         self.final_estimator_ = final
         return self
 

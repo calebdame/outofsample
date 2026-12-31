@@ -5,10 +5,24 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.base import clone
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.metrics import accuracy_score, average_precision_score, log_loss, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    log_loss,
+    precision_recall_fscore_support,
+    roc_auc_score,
+)
+from sklearn.svm import LinearSVC
 
-from outofsample import OOSClassifier, OOSRegressor
+from outofsample import (
+    OOSClassifier,
+    OOSRegressor,
+    OOSRepeated,
+    OOSStackingClassifier,
+    model_report,
+)
 
 
 class TestDefaultMetrics:
@@ -149,14 +163,16 @@ class TestProbabilityMetrics:
 class TestFoldMissingClasses:
     """Fold metrics must use the full class set, not the labels present in a fold."""
 
-    def test_multiclass_fold_uses_weighted_average(self):
+    def test_weighted_average_counts_the_rows_of_the_fold(self):
         from sklearn.metrics import f1_score
 
         from outofsample._metrics import compute_fold_metrics
 
         yt = np.array([1, 2, 1, 2, 2])
         yp = np.array([1, 2, 2, 2, 1])
-        res = compute_fold_metrics(yt, yp, None, True, {"f1": "f1"}, classes=np.array([0, 1, 2]))
+        res = compute_fold_metrics(
+            yt, yp, None, True, {"f1": "f1_weighted"}, classes=np.array([0, 1, 2])
+        )
         assert res["f1"] == pytest.approx(f1_score(yt, yp, average="weighted"))
 
     def test_multiclass_fold_roc_auc_not_binary(self):
@@ -317,3 +333,90 @@ class TestSklearnNames:
             model = OOSClassifier(LogisticRegression(), id_col=None, cv=cv).fit(X, y)
         assert not [w for w in caught if "roc" in str(w.message).lower()]
         assert all("roc_auc" not in fold for fold in model.cv_results_["folds"])
+
+
+class TestOneNameOneMeaning:
+    """``f1`` is that of the positive class, by default and on request."""
+
+    @staticmethod
+    def _data(n_classes):
+        rng = np.random.RandomState(0)
+        X = rng.randn(400, 3)
+        y = (X[:, 0] + rng.randn(400) > 1).astype(int)
+        return X, y if n_classes == 2 else (X + rng.randn(400, 3)).argmax(axis=1)
+
+    def test_two_classes(self):
+        X, y = self._data(2)
+        labels = np.array(["no", "yes"])[y]
+        default = OOSClassifier(LogisticRegression(), id_col=None, cv=4, random_state=0)
+        named = clone(default).set_params(scoring=["f1", "precision", "recall"])
+        overall = default.fit(X, labels).cv_results_["overall"]
+        pred = default.predict(X)
+        expected = precision_recall_fscore_support(labels, pred, average="binary", pos_label="yes")
+        for name, value in zip(("precision", "recall", "f1"), expected, strict=False):
+            assert overall[name] == pytest.approx(value)
+            assert named.fit(X, labels).cv_results_["overall"][name] == overall[name]
+        assert not [name for name in overall if name.endswith("_weighted")]
+        frame = pd.DataFrame(X, columns=list("abc"))
+        report = model_report(clone(default).fit(frame, labels), frame, labels)
+        assert report.scores.loc["recall", "out_of_sample"] == overall["recall"]
+        assert report.scores["training"].notna().all()
+
+    def test_more_classes(self):
+        X, y = self._data(3)
+        model = OOSClassifier(LogisticRegression(), id_col=None, cv=4, random_state=0).fit(X, y)
+        overall = model.cv_results_["overall"]
+        assert {"f1", "precision", "recall", "roc_auc"}.isdisjoint(overall)
+        expected = precision_recall_fscore_support(y, model.predict(X), average="weighted")
+        for name, value in zip(("precision", "recall", "f1"), expected, strict=False):
+            assert overall[f"{name}_weighted"] == pytest.approx(value)
+        with pytest.raises(ValueError, match="'f1' needs two classes, use 'f1_weighted' or"):
+            clone(model).set_params(scoring=["accuracy", "f1"]).fit(X, y)
+
+
+class TestWithoutProbabilities:
+    """Rank metrics need the order of the scores only."""
+
+    DATA = TestOneNameOneMeaning._data(2)
+    BASES = (("svm", LinearSVC(random_state=0)),)
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            OOSClassifier(LinearSVC(random_state=0), id_col=None, random_state=0),
+            OOSStackingClassifier(
+                list(BASES), LinearSVC(random_state=0), id_col=None, random_state=0
+            ),
+            OOSRepeated(LinearSVC(random_state=0), 2, id_col=None, random_state=0),
+        ],
+        ids=["classifier", "stacking", "repeated"],
+    )
+    def test_decision_function_is_enough(self, model):
+        X, y = self.DATA
+        model = clone(model).set_params(scoring=["roc_auc", "average_precision"]).fit(X, y)
+        if hasattr(model, "decision_function"):
+            scores = model.decision_function(X)
+            assert model.cv_results_["overall"] == pytest.approx(
+                {
+                    "roc_auc": roc_auc_score(y, scores),
+                    "average_precision": average_precision_score(y, scores),
+                }
+            )
+        assert model.cv_results_["overall"]["roc_auc"] > 0.7
+        assert not [c for c in model.get_oos_predictions().columns if "probability" in str(c)]
+
+    def test_default_has_the_auc(self):
+        model = OOSClassifier(LinearSVC(random_state=0), id_col=None).fit(*self.DATA)
+        assert "roc_auc" in model.cv_results_["overall"]
+        assert "neg_log_loss" not in model.cv_results_["overall"]
+
+    def test_impossible_metric(self):
+        model = OOSClassifier(LinearSVC(), id_col=None, scoring=["accuracy", "neg_log_loss"])
+        with pytest.raises(ValueError, match="'neg_log_loss' needs predict_proba"):
+            model.fit(*self.DATA)
+        with pytest.warns(UserWarning, match="skipped"):
+            model.set_params(strict=False).fit(*self.DATA)
+        assert set(model.cv_results_["overall"]) == {"accuracy"}
+        X, y = TestOneNameOneMeaning._data(3)
+        with pytest.raises(ValueError, match="'roc_auc' needs predict_proba"):
+            OOSClassifier(LinearSVC(), id_col=None, scoring="roc_auc").fit(X, y)

@@ -46,6 +46,12 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
     Primary use case: OOS feature engineering for stacking/blending,
     preventing information leakage in feature preprocessing pipelines.
 
+    Use it for transformers whose output columns mean the same whatever rows
+    they were trained on, such as scalers and target encoders. Each fold has
+    its own transformer, so components of a PCA, clusters or one-hot columns
+    can differ between folds, and a model trained on the joined output is
+    wrong. ``OOSPipeline`` keeps every model with its own transformer.
+
     Sparse transformer outputs (e.g. ``OneHotEncoder`` with
     ``sparse_output=True``) are densified during fold assembly; for very
     high-cardinality encodings prefer ``sparse_output=False`` equivalents
@@ -54,8 +60,8 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
     Args:
         estimator: A scikit-learn-compatible transformer implementing
             ``fit`` and ``transform``.
-        id_col: Column name or index for unique identifiers. None uses
-            row indices.
+        id_col: Column name or index for unique identifiers. None
+            recognizes rows by their content.
         cv: Number of folds or a scikit-learn CV splitter.
         random_state: Seed for the internal fold splitter.
         verbose: Verbosity level. 0 = silent, 1 = progress bar.
@@ -93,7 +99,8 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
 
         Args:
             estimator: Any sklearn-compatible transformer with fit/transform.
-            id_col: Column name, positional index, or None for row indices.
+            id_col: Column name, positional index, or None to recognize rows by
+                their content.
             cv: Number of folds or an sklearn CV splitter instance.
             random_state: Seed for the internal fold splitter.
             verbose: 0 = silent, 1 = progress bar (requires tqdm).

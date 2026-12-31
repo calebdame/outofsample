@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from ._fingerprint import content_ids
-from ._routing import id_keys, route_ids
+from ._fingerprint import content_ids, look_alikes
+from ._routing import has_duplicate_ids, id_keys, route_ids
 from ._time import TimeFolds, plan_folds, route_by_time
 from ._validation import (
     check_id_kind,
@@ -70,10 +71,36 @@ def _split(X: Any, est: Any, ids: Any | None, *, by_position: bool = False) -> R
             features = features.drop(columns=[cv.time_col])
     by_content = no_ids and not by_position
     if by_content:
-        columns = [features.iloc[:, j] for j in range(features.shape[1])]
-        columns.extend(extra for extra in (groups, times) if extra is not None)
-        id_array = content_ids(columns, len(features))
+        id_array = content_ids(_content(features, groups, times), len(features))
     return Rows(features, id_array, groups, times, by_content)
+
+
+def repeated_rows_message(ids: np.ndarray) -> str:
+    """Warning about rows without an ID that have the same content."""
+    return (
+        f"{len(ids) - len(pd.unique(ids))} of {len(ids)} rows repeat the features of another "
+        "row. Without IDs they cannot be told apart, so identical rows share a fold. If they "
+        "belong to different people or events, use id_col or pass ids=."
+    )
+
+
+@contextmanager
+def content_as_ids(rows: Rows) -> Iterator[None]:
+    """For wrappers that pass the fingerprints of ``rows`` on as IDs.
+
+    The inner wrapper would ask for ``group_col`` when two rows are identical.
+    """
+    with warnings.catch_warnings():
+        if rows.by_content and has_duplicate_ids(rows.ids):
+            warnings.filterwarnings("ignore", message="Duplicate IDs detected")
+            warnings.warn(repeated_rows_message(rows.ids), UserWarning, stacklevel=4)
+        yield
+
+
+def _content(features: pd.DataFrame, groups: Any, times: Any) -> list[Any]:
+    """Columns that identify a row without an ID."""
+    columns = [features.iloc[:, j] for j in range(features.shape[1])]
+    return [*columns, *(extra for extra in (groups, times) if extra is not None)]
 
 
 def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
@@ -113,7 +140,15 @@ def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
         )
     est._id_kind_ = training_id_kind(rows.ids, strict=est.strict)
     est._id_source_ = {"kind": "content" if rows.by_content else "given"}
+    if rows.by_content:
+        record_look_alikes(est, rows)
     return rows
+
+
+def record_look_alikes(est: Any, rows: Rows) -> None:
+    """Store what ``predict_rows`` needs to notice rounded copies of ``rows``."""
+    columns = _content(rows.features, rows.groups, rows.times)
+    est._id_source_["look_alikes"] = look_alikes(columns, rows.ids)
 
 
 def _id_map(est: Any) -> dict[Any, Any]:
@@ -173,7 +208,31 @@ def predict_rows(est: Any, X: Any, ids: Any | None, *, check: bool = True) -> Ro
     if check:
         check_ids(est, rows.ids)
         _check_groups(est, rows)
+        if rows.by_content:
+            _warn_about_look_alikes(est, rows)
     return rows
+
+
+def _warn_about_look_alikes(est: Any, rows: Rows) -> None:
+    """Warn about new rows that are training rows with rounded numbers."""
+    known = _fitted_id_source(est).get("look_alikes")
+    if known is None:
+        return
+    new = np.flatnonzero(route_ids(_id_map(est), rows.ids) == -1)
+    if not len(new):
+        return
+    columns = [pd.Series(c).iloc[new] for c in _content(rows.features, rows.groups, rows.times)]
+    alike = np.isin(content_ids(columns, len(new), known["precision"]), known["keys"])
+    n_alike = int(np.count_nonzero(alike))
+    if n_alike > 3 * known["chance"] * len(new):
+        warnings.warn(
+            f"{n_alike} of {len(rows.ids)} rows are nearly equal to training rows, but not equal: "
+            "their numbers differ in the later digits, for example because an export rounded "
+            "them. Without an ID column they count as new rows. If they are training rows, "
+            "their scores are in-sample. Pass the original values, or use id_col or ids=.",
+            UserWarning,
+            stacklevel=5,
+        )
 
 
 def _check_positions(est: Any, source: dict[str, Any], n_rows: int) -> None:

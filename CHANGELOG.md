@@ -17,6 +17,8 @@ The old names raise errors that say this.
 The sections below have the details.
 
 - Results change: probabilities of `OOSCalibratedClassifier` with `"platt"` and `"beta"`, and with the default, which is `"beta"` now, scores of `OOSPipeline`, prior and scores of `OOSPUClassifier`, sets of `OOSConformalClassifier`, and predictions for new rows of a known group
+- `cv_results_["overall"]["f1"]`, `precision` and `recall` are those of the positive class for two classes, as with `scoring=["f1"]` and in scikit-learn. They were averages weighted by class size, so they were larger for rare classes (0.84 instead of 0.35 for an event with a rate of 14%). For more classes the averages are called `f1_weighted`, `precision_weighted` and `recall_weighted`
+- `get_untrusted_types` raises for a joblib file (it returned an empty list), and `load_model(..., trusted=[...])` refuses one
 - `get_oos_predictions()` returns a DataFrame in the order of the training data, not a dict
 - `id_col=None` recognizes training rows by their content, not by their position
 - With `group_col`, `X` needs the group column at prediction time if it has new rows
@@ -39,6 +41,8 @@ The sections below have the details.
 - `leak_check(estimator, X, y, ...)` looks for target leakage in one call and returns a `LeakReport` with findings (severity, evidence, advice) and a short text form. It takes a scikit-learn estimator (the evaluation under test is then cross-validation on random rows) or a wrapper, fitted or not (its own folds). Checks: rows that share an ID or a group in different folds, exact and near copies in different folds, random folds that beat folds of whole time blocks, a single column that predicts the target almost perfectly, ID-like columns with signal, columns that are a target encoding computed on all rows, rows no fold model holds out, target-dependent steps of pipelines saved by 1.1.0, and a claimed score above the honest one. Measured effects use folds of whole units against folds of shuffled units, with the error rate `alpha` and the smallest inflation that matters, `tolerance`, as named settings; findings that are not facts are worded as suspicious. See `docs/leak-check.md`
 - `OOSThresholdClassifier`: chooses the decision cutoff of a binary classifier from out-of-sample scores, for a metric (`"f1"`, `"balanced_accuracy"`, ...), a metric under a constraint (`scoring="precision", constraint=("recall", 0.8)`) or a gain per outcome (`scoring={"tp": 50, "fp": -5, "fn": -100}`). `best_score_` is measured with cutoffs chosen without the fold they are applied to, next to the usual `optimistic_score_`; bootstrap intervals for the value and the cutoff resample whole IDs and groups. Names follow scikit-learn's `TunedThresholdClassifierCV`. Works with `TimeFolds`, `save_model` and `routing_report`, as the last step of `OOSPipeline`, and inside `OOSSearch` and `OOSRepeated`; see `docs/best-cutoff.md` for the measurements and the limits
 - `model_report(model, X, y, segments=None)`: one object with the out-of-sample scores and their spread over the folds, the gap to the training scores, calibration, interval coverage and width, scores by segment and the most suspicious rows, as plain data and as readable text. Every number is the one of the underlying function. It raises when the rows are not the training rows of the model
+- `load_model(..., format="skops")` refuses a joblib file before anything is loaded
+- With `id_col=None`, a warning when new rows are nearly equal to training rows, for example because an export rounded them
 
 ### Fixed
 
@@ -70,6 +74,9 @@ The sections below have the details.
 - `interval_method="cv_plus"` scores training rows with the model that held them out. It used all fold models, most of which were trained on the row, so the coverage on training data was up to 1.0
 - `calibration_method="auto"` chooses one method on the pooled out-of-sample scores and uses it in every fold. It chose per calibrator, so the folds could use different methods and `best_calibration_method_` named only one of them
 - `OOSConformalQuantileRegressor` uses the lower and upper quantile predictions in order where the two models cross. Such rows got an interval of width 0
+- `cv_results_` survives `save_model` and `load_model`. It was empty after loading, except for the stacking wrappers
+- `scoring="roc_auc"` and `"average_precision"` work with binary classifiers that only have `decision_function`. A requested metric that cannot be computed, such as `"neg_log_loss"` without probabilities or `"f1"` with three classes, raises under `strict=True` and warns otherwise. It was left out, or computed as a weighted average
+- `conformal_cv=<int>` warns when a margin rests on the rows of only a few IDs or groups
 
 ### Changed
 

@@ -15,9 +15,9 @@ from sklearn.utils.validation import check_is_fitted
 from ._diagnostics import _router
 from ._facade import DelegatingWrapper, _wrapped_has, is_composite, shared_parameters
 from ._intervals import interval_coverage
-from ._metrics import compute_fold_metrics, resolve_scoring
+from ._metrics import check_computable, compute_fold_metrics, resolve_scoring
 from ._prediction import drop_unscored, pick_labels
-from ._rows import fit_rows, predict_rows, route_rows, with_group_column
+from ._rows import content_as_ids, fit_rows, predict_rows, route_rows, with_group_column
 from ._sklearn import add_new_parameters, merge_sample_weight
 from ._splits import check_cv
 from ._validation import validate_target
@@ -163,16 +163,17 @@ class OOSRepeated(DelegatingWrapper):
         template = self._template()
 
         repeats = []
-        for r, seed in enumerate(seeds.tolist()):
-            wrapper = clone(template).set_params(random_state=seed)
-            if r > 0 and _can_skip_general(wrapper):
-                # New rows never use the general models of later repeats
-                wrapper.set_params(new_rows="average")
-            with warnings.catch_warnings():
-                if r > 0:  # the first repeat has said everything about the data
-                    warnings.simplefilter("ignore", UserWarning)
-                wrapper.fit(frame, y_arr, ids=rows.ids, **fit_params)
-            repeats.append(wrapper)
+        with content_as_ids(rows):
+            for r, seed in enumerate(seeds.tolist()):
+                wrapper = clone(template).set_params(random_state=seed)
+                if r > 0 and _can_skip_general(wrapper):
+                    # New rows never use the general models of later repeats
+                    wrapper.set_params(new_rows="average")
+                with warnings.catch_warnings():
+                    if r > 0:  # the first repeat has said everything about the data
+                        warnings.simplefilter("ignore", UserWarning)
+                    wrapper.fit(frame, y_arr, ids=rows.ids, **fit_params)
+                repeats.append(wrapper)
         self.repeats_ = repeats
         self._new_rows_in_fit_ = _new_rows(repeats[0])
         self._store_oos(frame, y_arr, rows.ids)
@@ -201,6 +202,8 @@ class OOSRepeated(DelegatingWrapper):
         self._oos_probs_ = self.predict_proba(frame, ids=ids) if has_proba else None
         is_clf = is_classifier(self.repeats_[0])
         scoring = resolve_scoring(self.scoring, is_clf, strict=self.strict)
+        if is_clf:
+            check_computable(self.scoring, scoring, self, self.classes_, strict=self.strict)
 
         def metrics(labels: Any, probs: Any, part: Any = slice(None)) -> dict[str, float]:
             return compute_fold_metrics(
@@ -214,7 +217,10 @@ class OOSRepeated(DelegatingWrapper):
 
         # The final output of every repeat, so that all numbers are of one kind
         labels = self.predict_repeats(frame, ids=ids)
-        probs = self.predict_repeats(frame, ids=ids, method="predict_proba") if has_proba else None
+        probs = None
+        if has_proba or (hasattr(self, "decision_function") and len(self.classes_) == 2):
+            method = "predict_proba" if has_proba else "decision_function"
+            probs = self.predict_repeats(frame, ids=ids, method=method)
         rows = predict_rows(self, frame, ids, check=False)
         repeats, folds = [], []
         for r, repeat in enumerate(self.repeats_):
@@ -224,7 +230,7 @@ class OOSRepeated(DelegatingWrapper):
                 routes = _routes(repeat, rows)
                 folds += [metrics(labels[r], single, routes == k) for k in np.unique(routes)]
         self._cv_results_ = {
-            "overall": metrics(self._oos_preds_, self._oos_probs_),
+            "overall": metrics(self._oos_preds_, None if probs is None else probs.mean(axis=0)),
             "repeats": repeats,
             "folds": folds,
         }
@@ -411,14 +417,19 @@ class OOSRepeated(DelegatingWrapper):
             ids: Explicit ID array.
 
         Returns:
-            Array with the shape of ``predict_proba`` or ``predict``. New rows
-            scored by one general model have the spread 0.
+            Array with the shape of ``predict_proba`` or ``predict``. NaN for new
+            rows, unless ``new_rows="average"``: one general model scores them,
+            so there is nothing to compare.
         """
         has_proba = hasattr(self, "predict_proba")
         if is_classifier(self.repeats_[0]) and not has_proba:
             raise ValueError("spread needs predict_proba for classifiers")
         method = "predict_proba" if has_proba else "predict"
-        return self.predict_repeats(X, ids=ids, method=method).std(axis=0)
+        spread = self.predict_repeats(X, ids=ids, method=method).std(axis=0)
+        if not self._averages_new_rows():
+            rows = predict_rows(self, X, ids, check=False)
+            spread[_routes(self.repeats_[0], rows) == -1] = np.nan
+        return spread
 
     def score(
         self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any | None = None
