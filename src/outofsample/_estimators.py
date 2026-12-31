@@ -101,13 +101,15 @@ def take_rows(blocks: Any, rows: np.ndarray) -> Any:
 def oos_frame(
     index: pd.Index,
     ids: np.ndarray,
-    folds: np.ndarray,
+    folds: np.ndarray | None,
     predictions: np.ndarray,
     probabilities: Any,
     classes: Any,
 ) -> pd.DataFrame:
     """Out-of-sample predictions as a DataFrame, one row per training row."""
-    columns: dict[str, Any] = {"id": ids, "fold": folds}
+    columns: dict[str, Any] = {"id": ids}
+    if folds is not None:
+        columns["fold"] = folds
     if predictions.ndim == 1:
         columns["prediction"] = predictions
     else:

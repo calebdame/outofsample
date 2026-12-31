@@ -209,6 +209,8 @@ def _router(model: Any) -> tuple[Any, int | None]:
         number of fold models (None for bagging PU, which routes to
         out-of-bag models instead of folds).
     """
+    if hasattr(model, "repeats_"):  # OOSRepeated: every repeat knows the same IDs
+        return _router(model.repeats_[0])
     if hasattr(model, "meta_models_"):  # stacking (its final_estimator_ is the meta-model)
         return model, len(model.meta_models_)
     if hasattr(model, "final_estimator_"):  # OOSPipeline

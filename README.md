@@ -130,6 +130,24 @@ New rows use a general model tuned on all rows. Repeated IDs and groups stay tog
 
 The honest score is that of the whole procedure "search, then fit". If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
 
+## Repeated Folds
+
+The out-of-sample score of a row depends on how the rows were split. `OOSRepeated` fits a wrapper on several different splits and averages the scores. Every one of them comes from models that were trained without the row:
+
+```python
+from outofsample import OOSRepeated
+
+model = OOSRepeated(OOSCalibratedClassifier(RandomForestClassifier()), n_repeats=5, id_col="id", cv=5)
+model.fit(X, y)
+model.predict_proba(X)       # mean of 5 out-of-sample probabilities per row
+model.spread(X)              # their standard deviation
+model.cv_results_            # metrics of the average, and of every repeat
+```
+
+It works around every wrapper except `OOSTransformer`, and around `OOSPipeline`, `OOSSearch` and plain estimators. Intervals are combined through the median of their ends, prediction sets through a majority vote. In theory a majority of `1 - alpha` sets covers with at least `1 - 2 * alpha`; repeats on the same data agree so much that the coverage stays about `1 - alpha`.
+
+The cost is `n_repeats` times one wrapper, in fit, predict, memory and file size. New rows are scored by the general model of the first repeat, so it is fitted once only. The default everywhere else stays one split.
+
 ## Probability Calibration
 
 Cross-calibrated probability estimates. Both the base model and calibrator are fully out-of-sample:
@@ -529,6 +547,7 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
 | `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
+| `OOSRepeated` | Average of several fold splits, with the spread between them |
 | `OOSSearch` | Grid or random search inside every fold, with an honest score |
 | `OOSPipeline` | Chain preprocessing steps with an estimator or wrapper, all fitted inside each fold |
 | `SHAPWrapper` | SHAP explainability adapter |
