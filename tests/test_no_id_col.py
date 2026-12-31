@@ -282,6 +282,51 @@ def test_pipeline_and_transformer():
     np.testing.assert_allclose(model.transform(X.iloc[::-1]), out[::-1])
 
 
+class TestRoundedCopies:
+    """A rounded training row counts as new and gets an in-sample score."""
+
+    @staticmethod
+    def _export(X, **kwargs):
+        return pd.read_csv(io.StringIO(X.to_csv(index=False, **kwargs)))
+
+    @pytest.mark.parametrize("fmt", ["%.8g", "%.6f", "%.4f"])
+    def test_warning(self, fmt, tmp_path):
+        X, y = _frame()
+        rounded = self._export(X, float_format=fmt)
+        save_model(_model(X, y), tmp_path)
+        pipe = OOSPipeline([("m", LogisticRegression())], id_col=None).fit(X, y)
+        for model in (_model(X, y), load_model(tmp_path), pipe):
+            with pytest.warns(UserWarning, match=r"of 240 rows are nearly equal to training rows"):
+                model.predict(rounded)
+        with pytest.warns(UserWarning, match="1 of 1 rows"):
+            model.predict(rounded[:1] if fmt != "%.8g" else (X[:1] * (1 + 2e-7)))
+
+    def test_no_warning_for_new_rows_or_exact_copies(self):
+        X, y = _frame()
+        rng = np.random.RandomState(1)
+        # One decimal column in 1 or 6 dimensions, coarse values, and only integers
+        frames = {
+            "decimals": lambda n: pd.DataFrame(rng.randn(n, 6)),
+            "one_decimal": lambda n: pd.DataFrame({"u": rng.uniform(size=n)}),
+            "mixed": lambda n: pd.DataFrame({"u": rng.uniform(size=n), "k": rng.randint(0, 3, n)}),
+            "prices": lambda n: pd.DataFrame(rng.randint(0, 9999, (n, 2)) / 100),
+            "integers": lambda n: pd.DataFrame(rng.randint(0, 50, (n, 3))),
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warnings.filterwarnings("ignore", message=".* rows repeat the features")
+            warnings.filterwarnings("ignore", message=".*valid feature names")
+            model = _model(X, y)
+            for copy in (X, self._export(X), X.astype(np.float32), X.to_numpy()):
+                model.predict(copy)
+                assert model.last_routing_["n_general"] == 0
+            for make in frames.values():
+                train = make(2000)
+                model = OOSRegressor(LinearRegression(), id_col=None).fit(train, rng.randn(2000))
+                for n in (1, 1, 1, 300, 20_000):
+                    model.predict(make(n))
+
+
 class TestModelsOfTheFirstRelease:
     """1.1.0 stored positions; nothing tells whether other rows are known."""
 

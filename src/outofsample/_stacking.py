@@ -33,10 +33,17 @@ from sklearn.base import (
 from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.utils.validation import check_is_fitted
 
-from ._metrics import compute_fold_metrics, resolve_scoring
+from ._metrics import check_computable, compute_fold_metrics, resolve_scoring
 from ._new_rows import AverageModel, averages, check_new_rows
 from ._parallel import run_tasks
-from ._prediction import align_proba, assemble, dispatch_predict, drop_unscored, routing_stats
+from ._prediction import (
+    align_proba,
+    assemble,
+    dispatch_predict,
+    drop_unscored,
+    metric_scores,
+    routing_stats,
+)
 from ._refresh import group_fold_map
 from ._routing import id_keys, migrate_fitted_state, split_units, unit_codes
 from ._rows import fit_rows, plan_time_folds, predict_rows, route_rows
@@ -438,10 +445,13 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
     ) -> None:
         n_samples = len(y_arr)
         pred_parts = []
-        probs: np.ndarray | None = None
+        scores: np.ndarray | None = None
         fold_indices = np.full(n_samples, UNSCORED)
         resolved = resolve_scoring(self.scoring, self._is_clf, strict=self.strict)
         classes = getattr(self, "classes_", None)
+        if self._is_clf:
+            meta = self.meta_models_[-1]  # with time folds, the first one is None
+            check_computable(self.scoring, resolved, meta, classes, strict=self.strict)
         per_fold: list[dict[str, float]] = []
         for k, rows in enumerate(fold_rows):
             meta = self.meta_models_[k]
@@ -451,16 +461,15 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             meta_X = self._meta_input(Z_outer[rows], X_features.iloc[rows])
             p = np.asarray(meta.predict(meta_X))
             pred_parts.append((rows, p))
-            fold_prob = None
-            if self._is_clf and hasattr(meta, "predict_proba"):
-                fold_prob = align_proba(meta.predict_proba(meta_X), meta.classes_, self.classes_)
-                if probs is None:
-                    probs = np.full((n_samples, len(self.classes_)), np.nan)
-                probs[rows] = fold_prob
+            fold_scores = metric_scores(meta, meta_X, self.classes_) if self._is_clf else None
+            if fold_scores is not None:
+                if scores is None:
+                    scores = np.full((n_samples, *fold_scores.shape[1:]), np.nan)
+                scores[rows] = fold_scores
             fold_indices[rows] = k
             per_fold.append(
                 compute_fold_metrics(
-                    y_arr[rows], p, fold_prob, self._is_clf, resolved, classes=classes
+                    y_arr[rows], p, fold_scores, self._is_clf, resolved, classes=classes
                 )
             )
         preds = assemble(n_samples, pred_parts)
@@ -469,7 +478,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         overall = compute_fold_metrics(
             y_scored,
             preds_scored,
-            None if probs is None else probs[scored],
+            None if scores is None else scores[scored],
             self._is_clf,
             resolved,
             classes=classes,
@@ -478,7 +487,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         self._row_labels_ = X_features.index.to_numpy()
         self._oos_ids_ = id_array
         self._oos_preds_ = preds
-        self._oos_probs_ = probs
+        self._oos_probs_ = None if scores is None or scores.ndim == 1 else scores
         self._oos_folds_ = fold_indices
 
     # ------------------------------------------------------------------

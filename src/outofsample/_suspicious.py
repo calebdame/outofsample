@@ -25,6 +25,8 @@ from ._diagnostics import routing_report
 from ._polars import like_input, to_numpy, to_pandas
 from ._validation import extract_ids_and_features, validate_target
 
+#: Share of flagged rows above which the model is more likely to blame than the labels
+_MANY_FLAGS = 0.3
 _SCORES = ("self_confidence", "margin")
 
 
@@ -178,6 +180,14 @@ def suspicious_rows(
             stacklevel=2,
         )
     table.attrs["n_unscored"] = n_unscored
+    if "flagged" in table and table["flagged"].mean() > _MANY_FLAGS:
+        warnings.warn(
+            f"{table['flagged'].mean():.0%} of the rows are flagged. That many wrong labels are "
+            "unlikely: the model probably cannot tell the classes apart, so its flags mean "
+            "little. Check its score in cv_results_.",
+            UserWarning,
+            stacklevel=2,
+        )
     # Stable sort, most suspicious first; rows without a score (NaN) go last
     order = np.argsort(-table["score"].to_numpy(), kind="stable")
     # Polars has no index: the row position becomes the column "row"

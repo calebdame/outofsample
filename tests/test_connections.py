@@ -21,9 +21,12 @@ from outofsample import (
     OOSSearch,
     OOSStackingClassifier,
     OOSThresholdClassifier,
+    OOSTransformer,
     TimeFolds,
     leak_check,
+    load_model,
     model_report,
+    save_model,
     suspicious_rows,
 )
 
@@ -255,3 +258,66 @@ class TestLeakCheck:
         )
         (finding,) = report.findings
         assert "remove the copies" in finding.advice and "legitimate" in finding.advice
+
+
+@pytest.mark.parametrize("fmt", ["joblib", "skops"])
+def test_scores_survive_saving(data, fmt, tmp_path):
+    if fmt == "skops":
+        pytest.importorskip("skops")
+    X, signal, _wrong = data
+    frame, y = _frame(X, "", ids=True), (signal > 0).astype(int)
+    models = [
+        OOSClassifier(LR),
+        OOSCalibratedClassifier(LR),
+        TestBestCutoff.CUT,
+        PIPE,
+        OOSSearch(LR, {"C": [0.1, 1.0]}),
+        OOSRepeated(LR, 2),
+    ]
+    for i, model in enumerate(models):
+        fitted = clone(model).set_params(random_state=0).fit(frame, y)
+        save_model(fitted, tmp_path, name="m", version=str(i), format=fmt)
+        loaded = load_model(tmp_path, name="m", version=str(i))
+        assert loaded.cv_results_ == fitted.cv_results_
+        assert loaded.cv_results_["overall"]
+        report, before = model_report(loaded, frame, y), model_report(fitted, frame, y)
+        pd.testing.assert_frame_equal(report.scores, before.scores)
+
+
+def test_report_says_why_there_are_no_scores(data):
+    X, signal, _wrong = data
+    frame, y = _frame(X, "", ids=True), (signal > 0).astype(int)
+    model = OOSClassifier(LR).fit(frame, y)
+    model.cv_results_ = {"overall": {}, "folds": [{}] * 5}  # as loaded from a file of 1.1.0
+    assert "saved by 1.1.0" in model_report(model, frame, y).not_applicable["scores"]
+    # A segment column does not have to be a feature
+    region = np.where(X["a"] > 0, "north", "south")
+    by_name = model_report(model, frame.assign(region=region), y, segments="region").segments
+    pd.testing.assert_frame_equal(by_name, model_report(model, frame, y, segments=region).segments)
+    with pytest.raises(TypeError, match="does not support OOSTransformer"):
+        model_report(OOSTransformer(StandardScaler()).fit(frame), frame, y)
+
+
+def test_repeated_rows_without_ids(data):
+    """Pipelines, searches and repeats pass fingerprints on as IDs; the advice must fit."""
+    X, signal, _wrong = data
+    X, y = pd.concat([X, X[:3]], ignore_index=True), np.r_[signal, signal[:3]] > 0
+    for model in (PIPE, OOSSearch(LR, {"C": [1.0]}), OOSRepeated(LR, 2)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            clone(model).set_params(id_col=None).fit(X, y)
+        messages = [str(w.message) for w in caught]
+        assert [m for m in messages if m.startswith("3 of 503 rows repeat the features")] != []
+        assert not [m for m in messages if "Duplicate IDs" in m]
+
+
+def test_small_findings_of_the_review(data):
+    X, signal, _wrong = data
+    frame = _frame(X, "", ids=True)
+    search = OOSSearch(DecisionTreeClassifier(random_state=0), {"max_depth": [None]}, cv=3)
+    table = search.fit(frame, (signal > 0).astype(int)).summary()
+    assert table["max_depth"].tolist() == [None] * 4
+    noise = np.random.RandomState(0).randint(0, 2, len(X))
+    model = OOSClassifier(LR, random_state=0).fit(frame, noise)
+    with pytest.warns(UserWarning, match="cannot tell the classes apart"):
+        suspicious_rows(model, frame, noise)

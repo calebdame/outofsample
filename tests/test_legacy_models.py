@@ -46,7 +46,8 @@ def test_loads_and_scores_training_rows_out_of_sample(saved, id_type, name, fmt)
     if fmt == "pickle":
         model = joblib.load(path)
     else:
-        model = load_model(path, trusted=get_untrusted_types(path))
+        trusted = get_untrusted_types(path) if fmt == "skops" else None
+        model = load_model(path, trusted=trusted)
     X, _y = legacy_models.data(id_type, name)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

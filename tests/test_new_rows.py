@@ -136,7 +136,8 @@ class TestEveryWrapper:
         else:
             path = save_model(model, tmp_path, format=fmt)
             assert not list(path.rglob("general_model.*"))
-            loaded = load_model(tmp_path, trusted=get_untrusted_types(tmp_path))
+            trusted = get_untrusted_types(tmp_path) if fmt == "skops" else None
+            loaded = load_model(tmp_path, trusted=trusted)
         out = np.asarray(getattr(loaded, WRAPPERS[name][1])(both), dtype=float)
         np.testing.assert_array_equal(out, score(both))
 

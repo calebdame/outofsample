@@ -78,6 +78,20 @@ def align_output(out: Any, method: str, model: Any, classes: Any) -> Any:
     return aligned
 
 
+def metric_scores(model: Any, X: Any, classes: Any) -> Any:
+    """What the metrics get besides the labels.
+
+    Class probabilities, or, for a binary classifier without them, the decision
+    values of the positive class (one-dimensional). None if it has neither.
+    """
+    if hasattr(model, "predict_proba"):
+        return align_output(model.predict_proba(X), "predict_proba", model, classes)
+    if not isinstance(classes, list) and len(classes) == 2 and hasattr(model, "decision_function"):
+        values = np.asarray(model.decision_function(X), dtype=float)
+        return values if values.ndim == 1 else None
+    return None
+
+
 def routing_stats(
     fold_indices: np.ndarray, n_folds: int | None, new_rows: str = "global"
 ) -> dict[str, Any]:

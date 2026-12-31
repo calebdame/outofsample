@@ -12,7 +12,7 @@ from sklearn.ensemble import ExtraTreesRegressor, RandomForestClassifier
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.linear_model import LinearRegression, LogisticRegression, QuantileRegressor
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import PredefinedSplit
+from sklearn.model_selection import PredefinedSplit, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -179,6 +179,8 @@ def _target_encoder():
     pytest.importorskip("sklearn", minversion="1.3")
     from sklearn.preprocessing import TargetEncoder
 
+    if inspect.signature(TargetEncoder).parameters["random_state"].default == "deprecated":
+        return TargetEncoder(cv=StratifiedKFold(5, shuffle=True, random_state=0))
     return TargetEncoder(random_state=0)
 
 

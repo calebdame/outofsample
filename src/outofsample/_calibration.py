@@ -151,7 +151,8 @@ class OOSCalibratedClassifier(
 
         Args:
             estimator: Any sklearn-compatible classifier with predict_proba.
-            id_col: Column name, index, or None for row indices.
+            id_col: Column name, index, or None to recognize rows by
+                their content.
             cv: Number of base OOS folds or an sklearn CV splitter.
             random_state: Seed for all splitting (base folds + calibration sub-folds).
             stratified: Use StratifiedKFold for binary targets.

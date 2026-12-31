@@ -81,9 +81,12 @@ _PROB_METRICS: dict[str, Any] = {
 }
 
 
-#: Default metric: ROC AUC for binary targets, nothing for more classes, where it
-#: would need one sort per class
-_BINARY_AUC = "roc_auc (binary)"
+_PRF_COLUMN = {"precision": 0, "recall": 1, "f1": 2}
+#: Metrics that need the order of the scores only. ``decision_function`` is enough for
+#: them with two classes
+_RANK_METRICS = {"roc_auc", "roc_auc_ovr", "roc_auc_ovo", "average_precision"}
+#: Suffixes of default metrics that apply to some targets only
+_BINARY, _MULTICLASS = " (binary)", " (multiclass)"
 
 
 def resolve_scoring(
@@ -152,16 +155,51 @@ def resolve_scoring(
     return resolved
 
 
+def check_computable(
+    scoring: Any, resolved: dict[str, Any], model: Any, classes: Any, *, strict: bool
+) -> None:
+    """Refuse (``strict``) or name requested metrics that this classifier cannot have.
+
+    Args:
+        scoring: The ``scoring`` parameter; None asks for nothing in particular.
+        resolved: Result of ``resolve_scoring``.
+        model: Classifier, whose methods decide which metrics are possible.
+        classes: Class labels.
+        strict: Raise instead of warn.
+    """
+    if scoring is None or isinstance(classes, list):
+        return
+    binary = len(classes) <= 2
+    problems = []
+    for name in resolved.values():
+        if name in _PRF_COLUMN and not binary:
+            problems.append(
+                f"{name!r} needs two classes, use '{name}_weighted'"
+                + (" or 'f1_macro'" if name == "f1" else "")
+            )
+        elif isinstance(name, str) and name in _PROB_METRICS:
+            if hasattr(model, "predict_proba"):
+                continue
+            if not (name in _RANK_METRICS and binary and hasattr(model, "decision_function")):
+                problems.append(f"{name!r} needs predict_proba, which the estimator does not have")
+    if not problems:
+        return
+    message = "scoring cannot be computed: " + "; ".join(dict.fromkeys(problems)) + "."
+    if strict:
+        raise ValueError(message + " Pass strict=False to skip it with a warning.")
+    warnings.warn(message + " It is skipped.", UserWarning, stacklevel=3)
+
+
 def _default_metrics(is_classifier: bool) -> dict[str, str]:
     """Return default metric name mappings for classification or regression."""
     if is_classifier:
         return {
             "accuracy": "accuracy",
             "balanced_accuracy": "balanced_accuracy",
-            "f1": "f1_weighted",
-            "precision": "precision_weighted",
-            "recall": "recall_weighted",
-            "roc_auc": _BINARY_AUC,
+            # A name means the same as in scikit-learn: "f1" is that of the positive class
+            **{name: name + _BINARY for name in _PRF_COLUMN},
+            **{f"{name}_weighted": f"{name}_weighted" + _MULTICLASS for name in _PRF_COLUMN},
+            "roc_auc": "roc_auc" + _BINARY,
             "neg_log_loss": "neg_log_loss",
         }
     return {
@@ -184,7 +222,8 @@ def compute_fold_metrics(
     Args:
         y_true: Ground truth labels/values.
         y_pred: Predictions.
-        y_prob: Probability estimates (or None).
+        y_prob: Probability estimates, decision values of the positive class
+            (one-dimensional, for metrics that need the order only), or None.
         is_classifier: Whether the task is classification.
         scoring: Either a pre-resolved dict from ``resolve_scoring()``, or
             a raw scoring parameter (str, list, dict, None) that will be
@@ -207,7 +246,8 @@ def compute_fold_metrics(
         return _multioutput_metrics(y_true, y_pred, y_prob, is_classifier, metric_map, classes)
     label_set = np.asarray(classes) if classes is not None else np.unique(y_true)
     avg_kw: dict[str, Any]
-    if len(label_set) > 2:
+    several = len(label_set) > 2
+    if several:
         avg_kw = {"average": "weighted"}
     else:
         # Positive class is the greater label, matching predict_proba[:, 1]
@@ -218,6 +258,14 @@ def compute_fold_metrics(
     for display_name, metric_key in metric_map.items():
         try:
             if isinstance(metric_key, str):
+                if metric_key.endswith(_MULTICLASS if not several else _BINARY):
+                    continue
+                default = metric_key.endswith(_BINARY)
+                metric_key = metric_key.removesuffix(_BINARY).removesuffix(_MULTICLASS)
+                if several and metric_key in _PRF_COLUMN:
+                    continue  # there is no positive class
+                if default and metric_key == "roc_auc" and len(np.unique(y_true)) < 2:
+                    continue
                 val = _prf_metric(metric_key, y_true, y_pred, avg_kw, prf_cache)
                 if val is None:
                     val = _compute_metric(metric_key, y_true, y_pred, y_prob, label_set, avg_kw)
@@ -233,9 +281,6 @@ def compute_fold_metrics(
             )
 
     return results
-
-
-_PRF_COLUMN = {"precision": 0, "recall": 1, "f1": 2}
 
 
 def _prf_metric(name: str, y_true: Any, y_pred: Any, avg_kw: dict[str, Any], cache: dict) -> Any:
@@ -291,9 +336,10 @@ def _compute_metric(
     if name in _PRED_METRICS:
         return _PRED_METRICS[name](y_true, y_pred, classes, avg_kw)
 
-    if name == _BINARY_AUC:
-        both = classes is not None and len(classes) == 2 and len(np.unique(y_true)) == 2
-        name = "roc_auc" if both else name
+    if y_prob is not None and y_prob.ndim == 1:
+        if name not in _RANK_METRICS:
+            return None
+        y_prob = np.column_stack([-y_prob, y_prob])
     if y_prob is not None and name in _PROB_METRICS:
         return _PROB_METRICS[name](y_true, y_prob, classes, avg_kw)
 

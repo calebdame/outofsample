@@ -33,7 +33,7 @@ from sklearn.utils.validation import check_is_fitted
 from ._new_rows import averages
 from ._parallel import run_tasks
 from ._routing import id_keys
-from ._rows import predict_rows
+from ._rows import predict_rows, record_look_alikes
 from ._validation import (
     slice_fit_params,
     training_id_kind,
@@ -441,6 +441,8 @@ def _refresh(
     est.oos_ids_ = [id_array[rows] for rows in fold_rows]
     est.train_ids_ = train_ids
 
+    if rows.by_content:
+        record_look_alikes(est, rows)
     est._refresh_outputs(X_features, y_arr, fold_rows)
 
 

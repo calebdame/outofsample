@@ -131,3 +131,13 @@ class TestMixedTrainingIds:
         X, y = _frame(np.array([i if i % 2 else f"s{i}" for i in range(40)], dtype=object))
         with pytest.raises(ValueError, match="IDs mix several types"):
             OOSRegressor(LinearRegression(), id_col="id", cv=3).fit(X, y)
+
+
+@pytest.mark.parametrize("dtype", [float, object])
+def test_floats_that_skip_integers(dtype):
+    """From 2^53 on, neighbouring integers become the same float."""
+    X = pd.DataFrame({"a": np.arange(40.0)})
+    ids = (2.0**53 + 2 * np.arange(40)).astype(dtype)
+    with pytest.raises(ValueError, match="floats of 9007199254740992 or more"):
+        OOSRegressor(LinearRegression()).fit(X, X["a"], ids=ids)
+    OOSRegressor(LinearRegression()).fit(X, X["a"], ids=ids - 2.0**52)

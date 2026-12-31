@@ -22,7 +22,7 @@ from sklearn.utils.validation import check_is_fitted
 from ._facade import DelegatingWrapper, build_wrapper, is_composite, shared_parameters
 from ._pipeline import OOSPipeline, _StepPipeline
 from ._routing import unit_codes
-from ._rows import fit_rows, with_group_column
+from ._rows import content_as_ids, fit_rows, with_group_column
 from ._sklearn import add_new_parameters, merge_sample_weight
 from ._splits import list_splits
 from ._time import TimeFolds, plan_folds, read_times
@@ -163,7 +163,9 @@ class OOSSearch(DelegatingWrapper):
     training rows, and scores rows that no part of the search has seen. The
     general model, for new rows, is tuned on all rows.
 
-    ``honest_score_`` is what to expect on new data. ``optimistic_score_`` is
+    ``honest_score_`` is what to expect on new data. It is the score of the
+    tuned models: around a calibrated, conformal or cutoff wrapper that is the
+    score before calibration, or at the usual cutoff. ``optimistic_score_`` is
     the usual cross-validated score of the best parameters, for comparison.
     The folds may choose different parameters; ``summary()`` shows them. The
     honest score belongs to the procedure "search, then fit", not to one set
@@ -303,7 +305,10 @@ class OOSSearch(DelegatingWrapper):
         if isinstance(self.cv, TimeFolds):
             fit_params[_TIMES] = read_times(rows.times)[0]
         final = self._build_wrapper(len(y_arr), rows)
-        final.fit(with_group_column(self, rows.features, rows), y_arr, ids=rows.ids, **fit_params)
+        with content_as_ids(rows):
+            final.fit(
+                with_group_column(self, rows.features, rows), y_arr, ids=rows.ids, **fit_params
+            )
         self.final_estimator_ = final
 
         base = _base_wrapper(final)
@@ -390,7 +395,18 @@ class OOSSearch(DelegatingWrapper):
         check_is_fitted(self)
         base = _base_wrapper(self.final_estimator_)
         models = [*base.models_, base.general_model_]
-        table = pd.DataFrame([*self.fold_params_, self.best_params_])
+        chosen = [*self.fold_params_, self.best_params_]
+        names = dict.fromkeys(name for params in chosen for name in params)
+        # A column of numbers would show the choice None as NaN
+        table = pd.DataFrame(
+            {
+                name: pd.Series(
+                    [params.get(name) for params in chosen],
+                    dtype=object if any(params.get(name) is None for params in chosen) else None,
+                )
+                for name in names
+            }
+        )
         table["inner_score"] = [model.best_score_ for model in models]
         table["held_out_score"] = [*self.honest_scores_, np.nan]
         table.index = pd.Index([*range(len(self.fold_params_)), "general"], name="fold")

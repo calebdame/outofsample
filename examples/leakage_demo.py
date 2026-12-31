@@ -13,6 +13,7 @@ Run with ``python examples/leakage_demo.py``. Takes a few seconds.
 
 from __future__ import annotations
 
+import inspect
 import warnings
 
 import numpy as np
@@ -35,6 +36,13 @@ def _noise_frame(n: int, n_categories: int, rng: np.random.Generator) -> pd.Data
     return X
 
 
+def _target_encoder(seed: int) -> TargetEncoder:
+    """Encoder with a fixed shuffle. scikit-learn 1.9 takes it as a splitter."""
+    if inspect.signature(TargetEncoder).parameters["random_state"].default == "deprecated":
+        return TargetEncoder(cv=StratifiedKFold(5, shuffle=True, random_state=seed))
+    return TargetEncoder(random_state=seed)
+
+
 def target_encoding_leak(n: int = 2000, seed: int = 0) -> dict[str, float]:
     """Target-encode a noise categorical on all rows, then cross-validate."""
     rng = np.random.default_rng(seed)
@@ -44,12 +52,12 @@ def target_encoding_leak(n: int = 2000, seed: int = 0) -> dict[str, float]:
 
     # Naive: encoder fitted on every row (sees every target), then CV the model.
     # fit(...).transform(...) uses plain, not cross-fitted, encodings.
-    encoded = TargetEncoder(random_state=seed).fit(X[["category"]], y).transform(X[["category"]])
+    encoded = TargetEncoder().fit(X[["category"]], y).transform(X[["category"]])
     naive = cross_val_predict(LogisticRegression(), encoded, y, cv=cv, method="predict_proba")[:, 1]
 
     # OOS: the encoder lives inside each fold model, so it never sees held-out targets
     model = OOSClassifier(
-        make_pipeline(TargetEncoder(random_state=seed), LogisticRegression()),
+        make_pipeline(_target_encoder(seed), LogisticRegression()),
         id_col="id",
         cv=5,
         random_state=seed,

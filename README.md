@@ -147,14 +147,14 @@ search = OOSSearch(
 )
 search.fit(X, y)
 search.predict_proba(X)      # every row scored by a model that was tuned and fitted without it
-search.honest_score_         # what to expect on new data
+search.honest_score_         # what to expect on new data (of the tuned models, see below)
 search.optimistic_score_     # the usual best cross-validated score, for comparison
 search.summary()             # chosen parameters and scores per fold
 ```
 
 New rows use a general model tuned on all rows. Repeated IDs and groups stay together in the inner folds, and with `TimeFolds` the inner folds are in time order too. The estimator can also be an `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalClassifier`, `OOSThresholdClassifier` or `OOSPipeline` (names like `clf__max_depth`), and `OOSSearch` can be the last step of an `OOSPipeline`; the other steps are then refitted in the inner folds.
 
-The honest score is that of the whole procedure "search, then fit". If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
+The honest score is that of the whole procedure "search, then fit". Around a calibrated, conformal or cutoff wrapper it is the score of the tuned models inside, before calibration or at the usual cutoff; score `predict_proba` or `predict` on the training rows for the final output. If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
 
 ## Repeated Folds
 
@@ -254,7 +254,7 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 | `alpha` | Miscoverage rate (0.1 = 90% intervals) |
 | `normalize` | Adaptive widths via OOS residual prediction |
 | `symmetric` | `False` for independent upper/lower scaling |
-| `conformal_cv` | `"cross"` (default) or int for sub-fold quantiles |
+| `conformal_cv` | `"cross"` (default) or int for sub-fold quantiles. An int needs many IDs or groups per fold: with 12 groups per fold the training rows were covered 0.88 instead of 0.90 |
 | `mondrian` | `"difficulty"` or a feature column: one margin per bin, so that the coverage is close to `1 - alpha` within each bin |
 | `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+ for new rows; jackknife+ via `cv="loo"`). Training rows always get intervals from the model that held them out |
 
@@ -497,6 +497,8 @@ oos_scaler = OOSTransformer(StandardScaler(), id_col="id", cv=5)
 X_oos = oos_scaler.fit_transform(X, y)
 ```
 
+Use it for transformers whose columns mean the same in every fold, such as scalers and target encoders. For PCA, clustering and one-hot encoding use `OOSPipeline`: their columns depend on the training rows, so a model on the joined output of several folds is wrong.
+
 **SHAP integration:**
 ```python
 from outofsample import SHAPWrapper
@@ -518,10 +520,15 @@ from outofsample import get_untrusted_types
 
 save_model(model, "models/", name="RF", version="v1", format="skops")
 
-get_untrusted_types("models/", name="RF", version="v1")
-# ['sklearn.tree._tree.Tree']  -- inspect before trusting
-loaded = load_model("models/", name="RF", version="v1", trusted=["sklearn.tree._tree.Tree"])
+# A file from somebody else: demand skops, look at the types, then load
+get_untrusted_types("models/", name="RF", version="v1")   # raises for a joblib file
+# ['sklearn.tree._tree.Tree']
+loaded = load_model(
+    "models/", name="RF", version="v1", format="skops", trusted=["sklearn.tree._tree.Tree"]
+)
 ```
+
+The file itself says which serializer it needs. Without `format=` and `trusted=`, `load_model` also opens joblib files, which can run any code. With `format="skops"` or `trusted=` it refuses them.
 
 | | `format="joblib"` (default) | `format="skops"` |
 |---|---|---|
@@ -723,7 +730,7 @@ The gap is the training score minus the out-of-sample score. All built-in metric
 
 **Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (on 20,000 rows, 5 folds took 19 s and not 59 s). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
 
-**Metrics.** `cv_results_` has accuracy, F1, precision, recall, log loss and, for binary targets, ROC AUC by default; R², MSE and MAE for regressors. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
+**Metrics.** `cv_results_` has accuracy, balanced accuracy and log loss by default. For two classes it also has `f1`, `precision` and `recall` of the positive class (`classes_[1]`) and `roc_auc`; for more classes `f1_weighted`, `precision_weighted` and `recall_weighted`. The names mean the same as in scikit-learn. Regressors have R², MSE and MAE. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
 
 **Weights and conformal intervals.** `sample_weight` is used to train the models, not in the conformal margins: every row counts the same there. The coverage refers to data distributed like the unweighted training rows. If the weights stand for another population, the coverage in that population can differ.
 
@@ -731,7 +738,7 @@ The gap is the training score minus the out-of-sample score. All built-in metric
 
 **ID matching.** Numeric IDs match by value (`1`, `1.0`, `np.int64(1)`). Dates and datetimes match by value in any unit or type (`datetime64[ns]`, `datetime64[D]`, `date`, `Timestamp`; a date is midnight), and time-zone-aware datetimes match by instant. Strings, bytes, UUIDs, tuples and other hashable objects match by equality.
 
-**Without an ID column.** With `id_col=None` a training row is recognized by its content: the features, and the group and time column if used. It is found in any order or subset, as a DataFrame or an array, and after a round trip through CSV or `float32` (numbers are compared to about 7 digits). Everything else is a new row. The index of a DataFrame is ignored. Three consequences:
+**Without an ID column.** With `id_col=None` a training row is recognized by its content: the features, and the group and time column if used. It is found in any order or subset, as a DataFrame or an array, as `float32`, and after a round trip through a CSV file with all digits. Everything else is a new row. **Rounded numbers do not match**, not even to 9 digits: rows from `to_csv(float_format="%.6f")`, `round(6)`, a `NUMERIC` database column or a spreadsheet count as new, and the general model, which was trained on them, scores them. `predict` warns about new rows that are nearly equal to training rows. It notices copies with 3 or more decimals, though not every row of them, and none that were rounded more strongly. If you have rounded copies, use an ID. The index of a DataFrame is ignored. Three consequences:
 
 - Rows with identical features cannot be told apart, so they share a fold; `fit` warns about them.
 - If a feature of a training row changes, for example because the age was updated, the row counts as new and is scored by the general model, which was trained on the old version of it.

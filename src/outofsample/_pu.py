@@ -122,7 +122,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             corrected but NOT post-calibrated — prefer it for ranking and
             thresholded decisions, prefer ``"elkan-noto"`` when calibrated
             probability magnitudes matter), or ``"bagging"``.
-        id_col: Column name, index, or None for row indices.
+        id_col: Column name, index, or None to recognize rows by
+            their content.
         cv: Folds for the inner OOS classifier (Elkan-Noto method).
         random_state: Seed for folds, bags, masking, and bootstraps.
         verbose: Verbosity for the inner OOS classifier.

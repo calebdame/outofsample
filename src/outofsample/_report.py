@@ -15,11 +15,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._diagnostics import routing_report
+from ._diagnostics import _is_extra_column, routing_report
 from ._estimators import _OOSBase
 from ._facade import DelegatingWrapper
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._polars import to_numpy, to_pandas
+from ._prediction import metric_scores
 from ._repeated import OOSRepeated
 from ._rows import predict_rows
 from ._suspicious import suspicious_rows
@@ -173,6 +174,8 @@ def model_report(
     independent. Rows without an out-of-sample score (first block of
     time-based folds) are left out of every part and counted in ``routing``.
     """
+    if hasattr(model, "transform") and not hasattr(model, "predict"):
+        raise TypeError(f"model_report does not support {type(model).__name__}: it has no score")
     # Polars input is converted once, here
     X, ids = to_pandas(X), to_numpy(ids)
     routing = routing_report(model, X, ids=ids)
@@ -200,6 +203,9 @@ def model_report(
             f"{routing['n_unscored']} of {n_rows} rows have no out-of-sample score and are left "
             "out of every part."
         )
+
+    if isinstance(segments, str) and _is_extra_column(model, X, segments):
+        segments, X = X[segments].to_numpy(), X.drop(columns=[segments])
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -252,6 +258,8 @@ def _outputs(base: Any, X: Any, ids: Any | None) -> dict[str, Any]:
     probability = None
     if _is_classifier(base) and hasattr(base, "predict_proba"):
         probability = base.predict_proba(X, ids=ids)
+    elif _is_classifier(base) and len(base.classes_) == 2 and hasattr(base, "decision_function"):
+        probability = base.decision_function(X, ids=ids)
     missing = pd.isna(prediction)
     scored = ~(missing.any(axis=1) if missing.ndim > 1 else missing)
     return {"prediction": prediction, "probability": probability, "scored": scored}
@@ -279,6 +287,12 @@ def _add_scores(
     if not (isinstance(results, dict) and "overall" in results and "folds" in results):
         report.not_applicable["scores"] = (
             f"{type(model).__name__} has no cv_results_ with overall and fold scores"
+        )
+        return
+    if not results["overall"]:
+        report.not_applicable["scores"] = (
+            "cv_results_ is empty: the model was saved by 1.1.0 or earlier, or fitted with "
+            "metrics that this estimator cannot have"
         )
         return
     folds = pd.DataFrame(results["folds"])
@@ -311,7 +325,7 @@ def _add_scores(
         )
         return
     features = predict_rows(base, X, ids, check=False).features
-    probability = general.predict_proba(features) if hasattr(general, "predict_proba") else None
+    probability = metric_scores(general, features, base.classes_) if _is_classifier(base) else None
     training = _metrics(base, y, np.asarray(general.predict(features)), probability)
     table["training"] = pd.Series(training, dtype=float).reindex(table.index)
     table["gap"] = table["training"] - table["out_of_sample"]

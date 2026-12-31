@@ -27,10 +27,10 @@ from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, Str
 from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted
 
-from ._metrics import compute_fold_metrics, resolve_scoring
+from ._metrics import check_computable, compute_fold_metrics, resolve_scoring
 from ._new_rows import AverageModel, averages, check_new_rows
 from ._parallel import run_tasks
-from ._prediction import align_output, dispatch_predict, drop_unscored, routing_stats
+from ._prediction import dispatch_predict, drop_unscored, metric_scores, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import (
     has_duplicate_ids,
@@ -40,7 +40,7 @@ from ._routing import (
     split_units,
     unit_codes,
 )
-from ._rows import Rows, fit_rows, plan_time_folds, predict_rows, route_rows
+from ._rows import Rows, fit_rows, plan_time_folds, predict_rows, repeated_rows_message, route_rows
 from ._sklearn import WrapperTagsMixin, if_estimator_has, merge_sample_weight
 from ._splits import check_cv, list_splits
 from ._time import UNSCORED, TimeFolds
@@ -88,7 +88,13 @@ def stack_probabilities(blocks: list[Any]) -> Any:
         return None
     if isinstance(blocks[0], list):
         return [np.vstack(output) for output in zip(*blocks, strict=True)]
-    return np.vstack(blocks)
+    return np.concatenate(blocks)
+
+
+def _probabilities(blocks: list[Any]) -> list[Any] | None:
+    """The blocks of all folds if they are probabilities, not decision values."""
+    has_values = blocks and (isinstance(blocks[0], list) or blocks[0].ndim == 2)
+    return blocks if has_values else None
 
 
 def take_rows(blocks: Any, rows: np.ndarray) -> Any:
@@ -153,7 +159,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         Args:
             estimator: Any sklearn-compatible estimator with fit/predict.
-            id_col: Column name, positional index, or None for row indices.
+            id_col: Column name, positional index, or None to recognize rows by their content.
                 Used for prediction routing (mapping each sample to its
                 fold model at predict time).
             cv: Number of folds or an sklearn CV splitter instance.
@@ -331,6 +337,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         resolved_scoring = resolve_scoring(self.scoring, is_clf, strict=self.strict)
         # Full label set for fold metrics
         metric_classes = self.classes_ if is_clf else None
+        if is_clf:
+            check_computable(
+                self.scoring, resolved_scoring, self.estimator, self.classes_, strict=self.strict
+            )
 
         # X_features is always a DataFrame (extract_ids_and_features converts);
         # slicing it directly preserves feature names and avoids a full copy
@@ -378,12 +388,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             """Fit one fold model and score the rows it did not see."""
             model = fit_model(train_idx)
             X_oos = X_features.iloc[oos_idx]
-            probs = None
-            if is_clf and hasattr(model, "predict_proba"):
-                probs = align_output(
-                    model.predict_proba(X_oos), "predict_proba", model, self.classes_
-                )
-            return model, model.predict(X_oos), probs
+            scores = metric_scores(model, X_oos, self.classes_) if is_clf else None
+            return model, model.predict(X_oos), scores
 
         # The general model takes longest, so it goes first
         tasks: list[Any] = [partial(fit_fold, *split) for split in splits]
@@ -422,7 +428,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         # Store raw fold results for lazy OOS prediction retrieval
         self._oos_raw_preds_ = all_pred
-        self._oos_raw_probs_ = all_prob if all_prob else None
+        self._oos_raw_probs_ = _probabilities(all_prob)
 
         return self
 
@@ -469,13 +475,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         codes, distinct = pd.factorize(rows.ids)
         if len(distinct) == len(codes):
             return None
-        warnings.warn(
-            f"{len(codes) - len(distinct)} of {len(codes)} rows repeat the features of another "
-            "row. Without IDs they cannot be told apart, so identical rows share a fold. If they "
-            "belong to different people or events, use id_col or pass ids=.",
-            UserWarning,
-            stacklevel=4,
-        )
+        warnings.warn(repeated_rows_message(rows.ids), UserWarning, stacklevel=4)
         if len(distinct) < n_splits:
             raise ValueError(
                 f"X has only {len(distinct)} different rows, too few for {n_splits} folds. Use "
@@ -593,10 +593,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
                 continue
             X_oos = X_features.iloc[rows]
             preds = model.predict(X_oos)
-            prob = None
-            if is_clf and hasattr(model, "predict_proba"):
-                prob = model.predict_proba(X_oos)
-                prob = align_output(prob, "predict_proba", model, self.classes_)
+            prob = metric_scores(model, X_oos, self.classes_) if is_clf else None
             per_fold.append(
                 compute_fold_metrics(
                     y_arr[rows], preds, prob, is_clf, resolved_scoring, classes=metric_classes
@@ -624,7 +621,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             empty = [p[:0] for p in first] if isinstance(first, list) else first[:0]
             it = iter(all_prob)
             all_prob = [empty if len(rows) == 0 else next(it) for rows in fold_rows]
-        self._oos_raw_probs_ = all_prob if all_prob else None
+        self._oos_raw_probs_ = _probabilities(all_prob)
 
     def refresh(
         self,

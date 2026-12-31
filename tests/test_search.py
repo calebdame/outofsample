@@ -205,7 +205,8 @@ class TestEveryWrapper:
             pytest.importorskip("skops")
         search, method = fitted(name)
         save_model(search, tmp_path, format=fmt)
-        loaded = load_model(tmp_path, trusted=get_untrusted_types(tmp_path))
+        trusted = get_untrusted_types(tmp_path) if fmt == "skops" else None
+        loaded = load_model(tmp_path, trusted=trusted)
         both = pd.concat([data[0], _new(data[0])])
         np.testing.assert_array_equal(getattr(loaded, method)(both), getattr(search, method)(both))
         assert loaded.fold_params_ == search.fold_params_

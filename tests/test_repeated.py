@@ -7,7 +7,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.base import clone, is_classifier
+from sklearn.base import BaseEstimator, ClassifierMixin, clone, is_classifier
 from sklearn.linear_model import LinearRegression, LogisticRegression, QuantileRegressor
 from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.model_selection import KFold
@@ -157,7 +157,8 @@ class TestEveryWrapper:
             loaded = joblib.load(tmp_path / "m")
         else:
             save_model(model, tmp_path, format=fmt)
-            loaded = load_model(tmp_path, trusted=get_untrusted_types(tmp_path))
+            trusted = get_untrusted_types(tmp_path) if fmt == "skops" else None
+            loaded = load_model(tmp_path, trusted=trusted)
         out = np.asarray(getattr(loaded, WRAPPERS[name][1])(both), dtype=float)
         np.testing.assert_array_equal(out, score(both))
         assert loaded.cv_results_ == model.cv_results_
@@ -223,7 +224,7 @@ class TestStatistics:
         model = OOSRepeated(TREE, 4, random_state=0).fit(X, target)
         single = model.predict_repeats(X, method="predict_proba")
         np.testing.assert_allclose(model.spread(X), single.std(axis=0))
-        assert (model.spread(_new(X)) == 0).all()
+        assert np.isnan(model.spread(_new(X))).all()
         accuracy = accuracy_score(target, model.predict(X))
         assert model.cv_results_["overall"]["accuracy"] == accuracy == model.score(X, target)
         assert len(model.cv_results_["repeats"]) == 4
@@ -232,6 +233,31 @@ class TestStatistics:
         np.testing.assert_array_equal(oos.filter(like="probability_"), model.predict_proba(X))
         np.testing.assert_array_equal(oos["id"], X["id"])
         assert oos.index.equals(X.index)
+
+
+class TestTies:
+    class Fixed(ClassifierMixin, BaseEstimator):
+        """Half of the seeds rank class 0 first, the others class 1."""
+
+        def fit(self, X, y):
+            self.classes_ = np.unique(y)
+            return self
+
+        def predict_proba(self, X):
+            p = 0.9 - 0.8 * (np.asarray(X)[:, 0] > 0)
+            return np.column_stack([p, 1 - p])
+
+        def predict(self, X):
+            return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+    def test_half_of_the_sets_is_no_majority(self, monkeypatch):
+        X, y = _data()
+        model = OOSRepeated(OOSConformalClassifier(self.Fixed()), 2, random_state=0)
+        model.fit(X, (y > 0).astype(int))
+        # Row 0: both labels once. Row 1: label 0 twice, label 1 once
+        sets = np.array([[[1, 0], [1, 1]], [[0, 1], [1, 0]]], dtype=bool)
+        monkeypatch.setattr(OOSRepeated, "predict_repeats", lambda *a, **k: sets)
+        np.testing.assert_array_equal(model.predict_set(X[:2]), [[True, True], [True, False]])
 
 
 class TestDetails:
