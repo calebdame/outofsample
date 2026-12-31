@@ -7,8 +7,11 @@ import pandas as pd
 import pytest
 from sklearn.base import clone
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.tree import DecisionTreeClassifier
 
-from outofsample import OOSPUClassifier
+from outofsample import OOSPUClassifier, load_model, save_model
+from outofsample._routing import unit_codes
 
 
 def make_pu_data(n=2000, prior=0.4, c=0.6, seed=0, n_features=4, shift=1.5):
@@ -541,3 +544,84 @@ class TestPriorCIFloor:
             model.fit(X, s)
         assert model.prior_ci_[0] >= s.mean()
         assert model.prior_ci_[0] <= model.prior_ <= model.prior_ci_[1]
+
+
+class TestRepeatedIdsAndGroups:
+    """Noise labels on near-identical rows: an honest AUC is about 0.5."""
+
+    @staticmethod
+    def _noise(unit, n_pos=40, seed=0):
+        rng = np.random.RandomState(seed)
+        code = np.repeat(np.arange(120), 4)
+        X = pd.DataFrame(rng.randn(120, 5)[code] + 1e-3 * rng.randn(480, 5), columns=list("abcde"))
+        X["id"] = code if unit == "id" else np.arange(480)
+        if unit == "group":
+            X["grp"] = [f"g{c}" for c in code]
+        s = (rng.permutation(120) < n_pos).astype(int)[code]
+        return X, s, "grp" if unit == "group" else None
+
+    @pytest.mark.parametrize("n_pos", [40, 80], ids=["few_positives", "few_unlabeled"])
+    @pytest.mark.parametrize("unit", ["id", "group"])
+    @pytest.mark.parametrize(
+        ("method", "params"),
+        [
+            ("elkan-noto", {}),
+            ("weighted", {}),
+            ("bagging", {}),
+            ("bagging", {"pos_bag_frac": 1.0}),
+            ("bagging", {"bag_size": 10_000}),
+        ],
+    )
+    def test_noise_scores_at_chance(self, method, params, unit, n_pos):
+        aucs = []
+        for seed in range(3):
+            X, s, group_col = self._noise(unit, n_pos, seed)
+            model = OOSPUClassifier(
+                DecisionTreeClassifier(random_state=0),
+                method=method,
+                group_col=group_col,
+                random_state=seed,
+                **params,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                model.fit(X, s)
+            aucs.append(roc_auc_score(s, model.predict_proba(X)[:, 1]))
+        assert np.mean(aucs) < 0.62
+
+    @pytest.mark.parametrize("unit", ["id", "group"])
+    def test_every_unit_is_out_of_bag_as_a_whole(self, unit):
+        X, s, group_col = self._noise(unit, n_pos=100)
+        model = OOSPUClassifier(
+            DecisionTreeClassifier(), method="bagging", group_col=group_col, random_state=0
+        ).fit(X, s)
+        oob = model._bag_oob_[[model._bag_id_to_row_[i] for i in X["id"]]]
+        assert oob.any(axis=1).all()
+        first = oob[::4]
+        np.testing.assert_array_equal(oob, np.repeat(first, 4, axis=0))
+
+    def test_saved_bagging_model_with_repeated_ids(self, tmp_path):
+        X, s, _ = self._noise("id")
+        model = OOSPUClassifier(
+            DecisionTreeClassifier(random_state=0), method="bagging", random_state=0
+        ).fit(X, s)
+        save_model(model, tmp_path)
+        np.testing.assert_array_equal(load_model(tmp_path).predict_proba(X), model.predict_proba(X))
+
+    def test_single_positive_cannot_be_out_of_bag(self):
+        X, _s, _ = self._noise("row")
+        s = np.zeros(480, dtype=int)
+        s[7] = 1
+        model = OOSPUClassifier(DecisionTreeClassifier(), method="bagging", random_state=0)
+        with pytest.raises(ValueError, match="1 IDs or groups are in every bag"):
+            model.fit(X, s)
+        with pytest.warns(UserWarning, match="in every bag"):
+            probs = model.set_params(strict=False).fit(X, s).predict_proba(X)
+        assert np.isfinite(probs).all()
+
+
+def test_unit_codes_link_rows_through_ids_and_groups():
+    ids = np.array([1, 1, 2, 3, 4, 5])
+    groups = np.array(["a", "b", "b", None, "c", None], dtype=object)
+    assert unit_codes(ids, groups).tolist() == [0, 0, 0, 1, 2, 3]
+    assert unit_codes(ids).tolist() == [0, 0, 1, 2, 3, 4]

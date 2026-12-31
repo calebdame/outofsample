@@ -93,7 +93,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             strict: If True (default), conditions that would silently produce
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
-                or splits duplicate IDs across folds, prediction IDs whose
+                or splits duplicate IDs or groups across folds, prediction IDs whose
                 type differs from the training IDs, unknown metric names,
                 and supervised transformer steps in ``OOSPipeline``. If
                 False, these conditions only emit a ``UserWarning``.
@@ -219,7 +219,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
                 oos_transforms_result = np.full((n_samples, oos_transformed.shape[1]), np.nan)
             oos_transforms_result[oos_idx] = oos_transformed
 
-        oos_complete = self._check_oos_integrity(n_samples)
+        oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
             self,
             row_fingerprints(
