@@ -15,6 +15,7 @@ from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
 from ._search import OOSSearch
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
+from ._suspicious import suspicious_rows
 from ._time import TimeFolds
 from ._transformer import OOSTransformer
 
@@ -42,6 +43,7 @@ __all__ = [
     "predict_oos",
     "routing_report",
     "save_model",
+    "suspicious_rows",
 ]
 
 try:
