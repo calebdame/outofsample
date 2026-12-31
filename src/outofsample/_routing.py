@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 from scipy.sparse import csgraph
+from sklearn.model_selection import KFold
 
 _TEMPORAL_TYPES = (datetime.date, datetime.timedelta, np.datetime64, np.timedelta64)
 
@@ -155,6 +156,32 @@ def _renumber(codes: np.ndarray) -> np.ndarray:
     missing = codes < 0
     codes = np.where(missing, codes.max(initial=0) + 1 + np.arange(len(codes)), codes)
     return pd.factorize(codes)[0]
+
+
+def subfold_splits(
+    units: np.ndarray, n_splits: int, rng: np.random.RandomState
+) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """Shuffled K-fold splits that keep every unit in one part.
+
+    Args:
+        units: Unit of every row (see ``unit_codes``).
+        n_splits: Number of parts.
+        rng: Random state, only advanced when a split is made.
+
+    Returns:
+        ``(train_idx, test_idx)`` pairs of row positions, or None when there
+        are fewer units than parts.
+    """
+    codes, uniques = pd.factorize(units)
+    if len(uniques) < n_splits:
+        return None
+    splits = KFold(n_splits=n_splits, shuffle=True, random_state=rng).split(uniques)
+    if len(uniques) == len(units):
+        return list(splits)
+    return [
+        (np.flatnonzero(np.isin(codes, train)), np.flatnonzero(np.isin(codes, test)))
+        for train, test in splits
+    ]
 
 
 def split_units(units: Any, splits: Iterable[tuple[np.ndarray, np.ndarray]]) -> set[Any]:

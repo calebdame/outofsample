@@ -19,8 +19,20 @@ from sklearn.utils.validation import check_is_fitted
 from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
-from ._routing import id_keys, migrate_fitted_state, route_ids, route_subfolds
-from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
+from ._routing import (
+    id_keys,
+    migrate_fitted_state,
+    route_ids,
+    route_subfolds,
+    subfold_splits,
+    unit_codes,
+)
+from ._validation import (
+    extract_ids_and_features,
+    reset_fitted_state,
+    split_columns,
+    validate_target,
+)
 
 # Minimum scores per (fold, bin) cell before Mondrian falls back to the
 # corresponding non-Mondrian quantile
@@ -405,7 +417,9 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         elif self.conformal_cv == "hybrid":
             self._fit_hybrid_quantiles(abs_residuals, fold_indices, n_folds)
         elif isinstance(self.conformal_cv, int):
-            self._fit_cv_quantiles(abs_residuals, fold_indices, n_folds)
+            _features, id_array, groups = split_columns(X, self.id_col, self.group_col, ids=ids)
+            oos_units = unit_codes(id_array, groups)[all_oos_indices]
+            self._fit_cv_quantiles(abs_residuals, fold_indices, n_folds, oos_units)
         else:
             raise ValueError(f"Invalid conformal_cv: {self.conformal_cv!r}")
 
@@ -526,7 +540,11 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         self._conformal_mode_ = "cross"
 
     def _fit_cv_quantiles(
-        self, abs_residuals: np.ndarray, fold_indices: np.ndarray, n_folds: int
+        self,
+        abs_residuals: np.ndarray,
+        fold_indices: np.ndarray,
+        n_folds: int,
+        oos_units: np.ndarray,
     ) -> None:
         """CV sub-fold quantiles within each fold.
 
@@ -534,6 +552,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             abs_residuals: Absolute OOS residuals.
             fold_indices: Fold assignment per residual.
             n_folds: Number of folds.
+            oos_units: Unit (linked IDs and groups) of each residual.
         """
         cv_cal = self.conformal_cv
         assert isinstance(cv_cal, int)  # guaranteed by the fit() dispatch
@@ -548,9 +567,10 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         for fold_i in range(n_folds):
             fold_mask = fold_indices == fold_i
             fold_positions = np.where(fold_mask)[0]
-            n_fold = len(fold_positions)
 
-            if n_fold < cv_cal:
+            # Rows that share an ID or a group stay in one sub-fold
+            sub_splits = subfold_splits(oos_units[fold_positions], cv_cal, rng)
+            if sub_splits is None:
                 # Too few samples for sub-folding — fall back to cross-conformal
                 # (quantile from OTHER folds' residuals to stay OOS)
                 cross_mask = fold_indices != fold_i
@@ -561,13 +581,10 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                     self._oos_to_subfold_[pos] = (fold_i, 0)
                 continue
 
-            sub_splitter = KFold(n_splits=cv_cal, shuffle=True, random_state=rng)
             sub_data: list[tuple[float, np.ndarray]] = []
             fold_train_pos: list[np.ndarray] = []
 
-            for sub_j, (sub_train_idx, sub_test_idx) in enumerate(
-                sub_splitter.split(fold_positions)
-            ):
+            for sub_j, (sub_train_idx, sub_test_idx) in enumerate(sub_splits):
                 train_pos = fold_positions[sub_train_idx]
                 test_pos = fold_positions[sub_test_idx]
                 q = self._conformal_quantile(abs_residuals[train_pos])

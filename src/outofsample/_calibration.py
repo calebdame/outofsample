@@ -11,7 +11,8 @@ are supported:
 - **CV-calibrate** (``calibration_cv=<int>``): each fold's OOS data is
   further split into sub-folds, and calibrators are fit in a leave-one-out
   fashion within each fold. Each calibrator is trained on its own fold
-  model's predictions — model-specific, no cross-model assumption.
+  model's predictions — model-specific, no cross-model assumption. Rows that
+  share an ID or a group stay in the same sub-fold.
 """
 
 from __future__ import annotations
@@ -23,12 +24,23 @@ from scipy.optimize import minimize_scalar
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import KFold
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
-from ._routing import id_keys, migrate_fitted_state, route_ids, route_subfolds
-from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
+from ._routing import (
+    id_keys,
+    migrate_fitted_state,
+    route_ids,
+    route_subfolds,
+    subfold_splits,
+    unit_codes,
+)
+from ._validation import (
+    extract_ids_and_features,
+    reset_fitted_state,
+    split_columns,
+    validate_target,
+)
 
 _PLATT_ALIASES = frozenset({"sigmoid", "platt"})
 
@@ -234,9 +246,15 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         n_folds = len(self.oos_classifier_.models_)
         is_binary = len(self.classes_) == 2
 
+        def oos_units() -> np.ndarray:
+            _features, id_array, groups = split_columns(X, self.id_col, self.group_col, ids=ids)
+            return unit_codes(id_array, groups)[all_oos_indices]
+
         # 3. Dispatch to calibration strategy
         if isinstance(self.calibration_cv, int):
-            self._fit_cv_calibrate(oos_probs, oos_y, oos_fold_indices, n_folds, is_binary)
+            self._fit_cv_calibrate(
+                oos_probs, oos_y, oos_fold_indices, n_folds, is_binary, oos_units()
+            )
         elif self.calibration_cv == "cross":
             self._fit_cross_calibrate(oos_probs, oos_y, oos_fold_indices, n_folds, is_binary)
         elif self.calibration_cv == "hybrid":
@@ -247,6 +265,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
                 oos_fold_indices,
                 n_folds,
                 is_binary,
+                oos_units(),
                 cv_cal=self.hybrid_cv_cal,
             )
             self._calibration_mode_ = "hybrid"
@@ -311,6 +330,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
+        oos_units: np.ndarray,
         cv_cal: int | None = None,
     ) -> None:
         """CV-calibrate: sub-fold calibration within each OOS fold.
@@ -326,6 +346,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
+            oos_units: Unit (linked IDs and groups) of each OOS prediction.
             cv_cal: Number of sub-folds. If None, uses ``self.calibration_cv``.
         """
         if cv_cal is None:
@@ -344,9 +365,10 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         for fold_i in range(n_folds):
             fold_mask = oos_fold_indices == fold_i
             fold_indices = np.where(fold_mask)[0]
-            n_fold = len(fold_indices)
 
-            if n_fold < cv_cal:
+            # Rows that share an ID or a group stay in one sub-fold
+            sub_splits = subfold_splits(oos_units[fold_indices], cv_cal, rng)
+            if sub_splits is None:
                 # Too few samples for sub-folding: fall back to cross-calibration
                 # (other folds' OOS data) so the calibrator never sees the rows
                 # it is applied to
@@ -356,11 +378,9 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
                 self._oos_to_cal_[fold_indices] = 0
                 continue
 
-            # Split this fold's OOS samples into cv_cal sub-folds
-            sub_splitter = KFold(n_splits=cv_cal, shuffle=True, random_state=rng)
             sub_fold_cals: list[tuple[Any, np.ndarray]] = []
 
-            for sub_j, (sub_train_idx, sub_test_idx) in enumerate(sub_splitter.split(fold_indices)):
+            for sub_j, (sub_train_idx, sub_test_idx) in enumerate(sub_splits):
                 # sub_train_idx/sub_test_idx are indices INTO fold_indices
                 cal_train_pos = fold_indices[sub_train_idx]
                 cal_test_pos = fold_indices[sub_test_idx]

@@ -81,6 +81,33 @@ def extract_ids_and_features(
     return X_features, id_array, col_name
 
 
+def split_columns(
+    X: Any, id_col: str | int | None, group_col: str | None, *, ids: Any | None = None
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray | None]:
+    """Separate the ID and group columns from the features.
+
+    Args:
+        X: Input data.
+        id_col: ID column (see ``extract_ids_and_features``).
+        group_col: Name of the group column, or None.
+        ids: Explicit ID array that overrides ``id_col``.
+
+    Returns:
+        ``(X_features, id_array, groups)``; ``groups`` is None without
+        ``group_col`` or when X does not have that column.
+    """
+    X_features, id_array, _ = extract_ids_and_features(X, id_col, ids=ids)
+    if group_col is None:
+        return X_features, id_array, None
+    if group_col in X_features.columns:
+        groups = X_features[group_col].to_numpy()
+        return X_features.drop(columns=[group_col]), id_array, groups
+    # The ID column can serve as the group column too
+    if isinstance(X, pd.DataFrame) and group_col in X.columns:
+        return X_features, id_array, X[group_col].to_numpy()
+    return X_features, id_array, None
+
+
 def _to_dataframe(X: Any) -> pd.DataFrame:
     """Convert input to a pandas DataFrame.
 
