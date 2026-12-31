@@ -11,6 +11,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.decomposition import PCA
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -88,6 +89,37 @@ MODELS = {
     "pipeline": (
         lambda: oos.OOSPipeline(
             [("scale", StandardScaler()), ("lr", LogisticRegression())], **_COMMON
+        ),
+        0,
+        "predict_proba",
+    ),
+    "pipeline_calibrated": (
+        lambda: oos.OOSPipeline(
+            [
+                ("scale", StandardScaler()),
+                ("lr", oos.OOSCalibratedClassifier(LogisticRegression())),
+            ],
+            **_COMMON,
+        ),
+        0,
+        "predict_proba",
+    ),
+    "pipeline_conformal": (
+        lambda: oos.OOSPipeline(
+            [("scale", StandardScaler()), ("cf", oos.OOSConformalRegressor(_LINEAR))], **_COMMON
+        ),
+        1,
+        "predict_interval",
+    ),
+    "pipeline_nested": (
+        lambda: oos.OOSPipeline(
+            [
+                ("scale", StandardScaler()),
+                ("pca", PCA(2, random_state=0)),
+                ("lr", LogisticRegression()),
+            ],
+            nested=True,
+            **_COMMON,
         ),
         0,
         "predict_proba",

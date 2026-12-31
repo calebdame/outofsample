@@ -93,9 +93,9 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
                 or splits duplicate IDs or groups across folds, prediction IDs whose
-                type differs from the training IDs, unknown metric names,
-                and supervised transformer steps in ``OOSPipeline``. If
-                False, these conditions only emit a ``UserWarning``.
+                type differs from the training IDs, and unknown
+                metric names. If False, these conditions only emit a
+                ``UserWarning``.
         """
         super().__init__(
             estimator=estimator,

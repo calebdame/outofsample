@@ -36,6 +36,12 @@
 - `cv` accepts NumPy integers and a list of `(train_idx, test_idx)` pairs in every wrapper. Generators and other invalid values raise a clear error
 - `sample_weight` is a named argument of `fit`, so that scikit-learn's metadata routing can request it
 - Sparse or one-dimensional `X`, `X` without features and `y=None` raise errors that say what is wrong
+- **`OOSPipeline` fits every step inside each fold**, like an sklearn `Pipeline` wrapped in `OOSClassifier`, and scores each row, known or new, with one matching chain. Before, the final models were trained on features from different fold transformers. When those disagree on the meaning of a column, the model was wrong: with a PCA on isotropic data the accuracy was 0.56 instead of 0.96, and one-hot columns could stand for different categories in different folds. Consequences:
+  - Steps that use the target do not leak, at any depth. `TargetEncoder` inside a `ColumnTransformer` or sklearn `Pipeline` was not detected and leaked slightly
+  - The `nested` parameter and the attributes `transformers_`, `fold_chains_` and `nested_from_` are gone. The fold chains are the models of `final_estimator_`
+  - Sparse output is passed on to the next step and not converted to a dense array. Use `OneHotEncoder(sparse_output=False)` in front of an estimator that needs dense input
+  - `mondrian` names a column of `X`, not a column of the transformed data
+  - Pipelines saved by 1.1.0 still load and predict as before, but cannot be saved again
 
 ## 1.1.0 (2026-12-04)
 

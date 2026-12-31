@@ -135,9 +135,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
                 or splits duplicate IDs or groups across folds, prediction IDs whose
-                type differs from the training IDs, unknown metric names,
-                and supervised transformer steps in ``OOSPipeline``. If
-                False, these conditions only emit a ``UserWarning``.
+                type differs from the training IDs, and unknown
+                metric names. If False, these conditions only emit a
+                ``UserWarning``.
         """
         self.estimator = estimator
         self.id_col = id_col

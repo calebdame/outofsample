@@ -63,6 +63,7 @@ _CALIBRATED_ATTRS = (
     "best_calibration_method_",
 )
 _CONFORMAL_ATTRS = (
+    "_mondrian_col_is_feature",
     "n_features_in_",
     "feature_names_in_",
     "quantiles_",
@@ -241,7 +242,7 @@ def save_model(
         ValueError: If the model has not been fitted or ``format`` is unknown.
         ImportError: If ``format="skops"`` and skops is not installed.
     """
-    from ._convenience import OOSPipeline
+    from ._pipeline import OOSPipeline
 
     if format not in SERIALIZERS:
         raise ValueError(f"format must be one of {SERIALIZERS}, got {format!r}")
@@ -412,10 +413,10 @@ def _save_any(model: Any, save_dir: Path, store: _Store) -> None:
     """Save any supported OOS wrapper into ``save_dir`` (dispatch)."""
     from ._calibration import OOSCalibratedClassifier
     from ._conformal_classifier import OOSConformalClassifier
-    from ._convenience import OOSPipeline
     from ._cqr import OOSConformalQuantileRegressor
     from ._estimators import _OOSBase
     from ._intervals import OOSConformalRegressor
+    from ._pipeline import OOSPipeline
     from ._pu import OOSPUClassifier
     from ._stacking import _OOSStackingBase
 
@@ -847,53 +848,57 @@ def _load_pu(base: Path, store: _Store) -> Any:
     return obj
 
 
+_PIPELINE_PARAMS = (
+    "id_col",
+    "cv",
+    "random_state",
+    "group_col",
+    "stratified",
+    "scoring",
+    "strict",
+)
+
+
 def _save_pipeline(model: Any, save_dir: Path, store: _Store) -> None:
+    if "transformers_" in vars(model):
+        raise ValueError(
+            "This pipeline was loaded from a file written by outofsample 1.1.0 or earlier. "
+            "It can predict but not be saved again. Fit it again, or keep the old file."
+        )
     _write_wrapper_meta(save_dir, "OOSPipeline", store)
-    step_names = [name for name, _t in model.transformers_]
     state = {
-        "params": {
-            "id_col": model.id_col,
-            "cv": model.cv,
-            "random_state": model.random_state,
-            "group_col": model.group_col,
-            "stratified": model.stratified,
-            "scoring": model.scoring,
-            "strict": model.strict,
-            "nested": getattr(model, "nested", "auto"),
-        },
-        "step_names": step_names,
-        "final_name": model.steps[-1][0],
-        "nested_from": getattr(model, "nested_from_", None),
+        "params": {name: getattr(model, name) for name in _PIPELINE_PARAMS},
+        "steps": [[name, clone(step)] for name, step in model.steps],
         "attrs": _collect_attrs(model, ("_id_kind_", "_id_source_")),
     }
     store.dump(state, save_dir, "state")
-    # Per-fold transformer chains of nested cross-fitting (plain estimators)
-    if getattr(model, "fold_chains_", None):
-        store.dump(model.fold_chains_, save_dir, "fold_chains")
-    for i, (_name, transformer) in enumerate(model.transformers_):
-        _save_base(transformer, save_dir / f"step_{i:02d}", store)
     _save_any(model.final_estimator_, save_dir / "final", store)
 
 
 def _load_pipeline(base: Path, store: _Store) -> Any:
-    from ._convenience import OOSPipeline
+    from ._pipeline import OOSPipeline
 
     state = store.load(base, "state")
-    transformers = []
-    for i, name in enumerate(state["step_names"]):
-        transformers.append((name, _load_any(base / f"step_{i:02d}", store)))
+    params = {name: state["params"][name] for name in _PIPELINE_PARAMS if name in state["params"]}
     final = _load_any(base / "final", store)
+    if "steps" in state:
+        obj = OOSPipeline(steps=[(name, step) for name, step in state["steps"]], **params)
+        obj.final_estimator_ = final
+        for k, v in state["attrs"].items():
+            setattr(obj, k, v)
+        return obj
 
+    # Written by outofsample <= 1.1.0 (see _legacy_pipeline)
+    transformers = [
+        (name, _load_any(base / f"step_{i:02d}", store))
+        for i, name in enumerate(state["step_names"])
+    ]
     steps = [(name, t.estimator) for name, t in transformers]
-    steps.append((state["final_name"], final))
-    obj = OOSPipeline(steps=steps, **state["params"])
+    obj = OOSPipeline(steps=[*steps, (state["final_name"], final)], **params)
     obj.transformers_ = transformers
     obj.final_estimator_ = final
-    # Artifacts written before nested cross-fitting have neither entry
     obj.nested_from_ = state.get("nested_from")
     obj.fold_chains_ = store.load(base, "fold_chains") if store.exists(base, "fold_chains") else []
-    for k, v in state.get("attrs", {}).items():
-        setattr(obj, k, v)
     migrate_pipeline_state(obj)
     return obj
 

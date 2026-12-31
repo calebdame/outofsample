@@ -5,12 +5,13 @@ from importlib.metadata import PackageNotFoundError, version
 from ._calibration import OOSCalibratedClassifier
 from ._compat import SHAPWrapper
 from ._conformal_classifier import OOSConformalClassifier
-from ._convenience import OOSPipeline, predict_oos
+from ._convenience import predict_oos
 from ._cqr import OOSConformalQuantileRegressor
 from ._diagnostics import classifier_two_sample_test, drift_report, routing_report
 from ._estimators import OOSClassifier, OOSModel, OOSRegressor
 from ._intervals import OOSConformalRegressor
 from ._persistence import UntrustedTypesError, get_untrusted_types, load_model, save_model
+from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
 from ._transformer import OOSTransformer

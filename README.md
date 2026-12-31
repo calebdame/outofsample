@@ -36,34 +36,23 @@ Works with any sklearn-compatible estimator: RandomForest, XGBoost, LightGBM, Ca
 
 ## OOSPipeline
 
-Chain transformers and estimators with guaranteed identical fold assignments across all steps:
+Chain transformers and an estimator. All steps are fitted inside each fold:
 
 ```python
 from outofsample import OOSPipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import StandardScaler, TargetEncoder
 
 pipe = OOSPipeline(
-    steps=[("scaler", StandardScaler()), ("clf", RandomForestClassifier())],
+    steps=[("encoder", TargetEncoder()), ("scaler", StandardScaler()), ("clf", RandomForestClassifier())],
     id_col="id", cv=5,
 )
 pipe.fit(X, y)
 pipe.predict(X)
 ```
 
-Target-dependent steps such as `TargetEncoder` are cross-fitted in a nested way (`nested="auto"`, the default): for every outer fold, the chain from the first target-dependent step onwards is refitted on the other folds with inner cross-fitting, so no model on a training row's prediction path — transformer or final fold model — has seen that fold's targets, directly or through features. Unseen IDs use the regular general chain. Each nested step costs about `K * K` extra fits; pipelines without target-dependent steps are unaffected.
+Each fold has its own chain, fitted on the other folds, that transforms and scores the rows of the fold. A general chain fitted on all rows scores new rows. The features therefore always match the model that uses them, also for PCA, clustering or one-hot encoding, whose output columns depend on the training rows. No step has seen the rows it scores, so steps that use the target (`TargetEncoder`, `SelectKBest`) do not leak, also inside a `ColumnTransformer` or an sklearn `Pipeline`. The ID and group columns are never passed to the steps.
 
-```python
-from sklearn.preprocessing import TargetEncoder
-
-pipe = OOSPipeline(
-    steps=[("encoder", TargetEncoder()), ("clf", RandomForestClassifier())],
-    id_col="id", cv=5,
-)
-```
-
-Transformers that accept `y=None` but use the target when given (e.g. `SelectKBest`) cannot be detected — pass `nested=True` to nest every step. Nesting needs a plain, `OOSClassifier` or `OOSRegressor` final step.
-
-Supports `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalQuantileRegressor` and `OOSConformalClassifier` as final steps:
+With an estimator as the last step this gives the same results as `OOSClassifier(sklearn.pipeline.Pipeline(steps))`. `OOSPipeline` also works with every other wrapper as the last step (calibrated, conformal, CQR, prediction sets, PU, stacking), and with `clone`, `GridSearchCV` and `set_params(clf__max_depth=5)`:
 
 ```python
 from outofsample import OOSCalibratedClassifier, OOSConformalRegressor
@@ -408,7 +397,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
 | `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
-| `OOSPipeline` | Chain steps with shared folds (nested cross-fitting for target-dependent steps) |
+| `OOSPipeline` | Chain preprocessing steps with an estimator or wrapper, all fitted inside each fold |
 | `SHAPWrapper` | SHAP explainability adapter |
 
 ### Functions
@@ -434,9 +423,9 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `stratified` | bool | `True` | Stratified folds for classifiers |
 | `group_col` | str or None | `None` | Group column for panel data. Keep it in `X` at predict time, so that new rows of known groups are matched to their fold |
 | `scoring` | str, list, dict, None | `None` | Metric names, or a dict of names / functions `f(y_true, y_pred)` |
-| `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs, target-dependent `OOSPipeline` steps) or a metric name is unknown |
+| `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs) or a metric name is unknown |
 
-**Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, float IDs too large to be exact, and target-dependent transformer steps in `OOSPipeline` that cannot be cross-fitted in a nested way (with `nested=False`, a calibrated or conformal final step, or a splitter that does not hold every row out exactly once). Pass `strict=False` to downgrade these to warnings.
+**Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, and float IDs too large to be exact. Pass `strict=False` to downgrade these to warnings.
 
 **ID matching.** Numeric IDs match by value (`1`, `1.0`, `np.int64(1)`). Dates and datetimes match by value in any unit or type (`datetime64[ns]`, `datetime64[D]`, `date`, `Timestamp`; a date is midnight), and time-zone-aware datetimes match by instant. Strings, bytes, UUIDs, tuples and other hashable objects match by equality.
 

@@ -127,12 +127,7 @@ class TestPartialCoverageSplitter:
         with pytest.raises(ValueError, match="never held out"):
             make(True).fit(X, y)
         with pytest.warns(UserWarning, match="never held out"):
-            if wrapper == "pipeline":
-                # Rows never held out leave NaN features for the final step
-                with pytest.raises(ValueError, match="NaN"):
-                    make(False).fit(X, y)
-            else:
-                make(False).fit(X, y)
+            make(False).fit(X, y)
 
     def test_predict_oos_returns_held_out_rows_with_ids(self):
         X, y = _frame(np.arange(120))

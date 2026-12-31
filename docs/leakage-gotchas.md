@@ -40,11 +40,9 @@ less damage, but still let held-out rows shape the training features.
 
 **With outofsample:** put preprocessing inside the estimator you wrap (for
 example an sklearn `Pipeline`): every fold model refits it on its own training
-rows, so held-out targets never reach it. `OOSPipeline` refuses transformer
-steps that require the target under `strict=True` (the default), because a
-target-dependent step's out-of-sample features for one fold's training rows
-come from transformers that saw the held-out fold's targets (second-order
-leakage).
+rows, so held-out targets never reach it. `OOSPipeline` does the same for its
+steps, and also works with a calibrated, conformal or stacking wrapper as the
+last step.
 
 ### 2. Duplicate IDs or groups split across folds
 

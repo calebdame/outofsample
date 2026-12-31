@@ -23,6 +23,7 @@ from sklearn.base import (
     is_classifier,
 )
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
+from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
@@ -61,6 +62,11 @@ def split_groups_message(n_split: int) -> str:
         "that saw their group. Use an integer cv (groups are then kept together) or a "
         "group-aware splitter such as GroupKFold."
     )
+
+
+def _last_step(model: Any) -> Any:
+    """The model itself, or the last step of a scikit-learn pipeline."""
+    return model[-1] if isinstance(model, Pipeline) else model
 
 
 class _OOSBase(WrapperTagsMixin, BaseEstimator):
@@ -113,9 +119,9 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
                 or splits duplicate IDs or groups across folds, prediction IDs whose
-                type differs from the training IDs, unknown metric names,
-                and supervised transformer steps in ``OOSPipeline``. If
-                False, these conditions only emit a ``UserWarning``.
+                type differs from the training IDs, and unknown
+                metric names. If False, these conditions only emit a
+                ``UserWarning``.
         """
         self.estimator = estimator
         self.id_col = id_col
@@ -640,19 +646,19 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
     def feature_importances_(self) -> np.ndarray:
         """Feature importances from the general model (tree-based estimators)."""
         check_is_fitted(self)
-        return self.general_model_.feature_importances_
+        return _last_step(self.general_model_).feature_importances_
 
     @property
     def coef_(self) -> np.ndarray:
         """Coefficients from the general model (linear estimators)."""
         check_is_fitted(self)
-        return self.general_model_.coef_
+        return _last_step(self.general_model_).coef_
 
     @property
     def intercept_(self) -> np.ndarray:
         """Intercept from the general model (linear estimators)."""
         check_is_fitted(self)
-        return self.general_model_.intercept_
+        return _last_step(self.general_model_).intercept_
 
     # ------------------------------------------------------------------
     # Additional sklearn-compatible methods

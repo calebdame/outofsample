@@ -92,6 +92,15 @@ def cross_conformal_quantiles(
     return per_fold, conformal_quantile(scores, alpha)
 
 
+def default_normalize_estimator(n_samples: int, random_state: Any) -> Any:
+    """Model of the residual magnitude when ``normalize_estimator`` is None."""
+    from sklearn.ensemble import ExtraTreesRegressor
+
+    # Scale depth with dataset size: log2(n) clamped to [4, 12]
+    depth = min(max(int(np.log2(max(n_samples, 16))), 4), 12)
+    return ExtraTreesRegressor(n_estimators=50, max_depth=depth, random_state=random_state)
+
+
 class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
     """Cross-conformal prediction intervals for regression.
 
@@ -214,9 +223,9 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
                 or splits duplicate IDs or groups across folds, prediction IDs whose
-                type differs from the training IDs, unknown metric names,
-                and supervised transformer steps in ``OOSPipeline``. If
-                False, these conditions only emit a ``UserWarning``.
+                type differs from the training IDs, and unknown
+                metric names. If False, these conditions only emit a
+                ``UserWarning``.
         """
         self.estimator = estimator
         self.id_col = id_col
@@ -644,13 +653,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         if self.normalize_estimator is not None:
             norm_est = self.normalize_estimator
         else:
-            from sklearn.ensemble import ExtraTreesRegressor
-
-            # Scale depth with dataset size: log2(n) clamped to [4, 12]
-            depth = min(max(int(np.log2(max(n_samples, 16))), 4), 12)
-            norm_est = ExtraTreesRegressor(
-                n_estimators=50, max_depth=depth, random_state=self.random_state
-            )
+            norm_est = default_normalize_estimator(n_samples, self.random_state)
 
         # Train OOS residual predictor using the same fold structure: the
         # resolved cv of the point model (cv="loo" is expanded to n there)
@@ -694,6 +697,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         if (
             self.mondrian is not None
             and self.mondrian != "difficulty"
+            # The steps of an OOSPipeline can encode the column
+            and not getattr(self, "_mondrian_col_is_feature", False)
             and isinstance(X, pd.DataFrame)
             and self.mondrian in X.columns
             and not np.issubdtype(np.asarray(X[self.mondrian]).dtype, np.number)
