@@ -167,13 +167,26 @@ calibrated_probs = model.predict_proba(X)
 | Method | Description |
 |---|---|
 | `"auto"` | The best of Platt, beta, isotonic and temperature by cross-validated Brier score. Chosen once and used in every fold (`best_calibration_method_`) |
-| `"platt"` (default) | Platt scaling on the log-odds, no penalty (2 params) |
-| `"beta"` | Beta calibration (3 params, captures asymmetry) |
+| `"beta"` (default) | Beta calibration (3 parameters, no penalty, also corrects asymmetric errors) |
+| `"platt"` | Platt scaling on the log-odds (2 parameters, no penalty) |
 | `"isotonic"` | Non-parametric, monotonic |
 | `"temperature"` | Divides the log-odds by one number. Cannot correct a score that is too high or too low on average |
 | `"venn-abers"` | Binary only. Also gives probability intervals with `predict_proba_interval` |
 
 Calibration strategies: `calibration_cv="cross"` (default) or `int` for CV sub-folds. `sample_weight` is used for the model and the calibrators.
+
+**Which method.** The default comes from a comparison on 22 public binary datasets with a random forest, gradient boosting and logistic regression, 6 seeds, 500 to 8,000 training rows, and versions of 8 of them with 1% positives (1,311 fits, scores on new rows). Difference to the uncalibrated model, negative is better, with a 95% interval over the datasets:
+
+| Method | Log loss | 500 rows | 1% positives | Brier score | Calibration error (ECE) | Clearly worse than no calibration |
+|---|---|---|---|---|---|---|
+| `"beta"` | **-0.028** [-0.035, -0.022] | **-0.035** | -0.017 | **-0.0033** | -0.017 | 1 of 219 cases |
+| `"venn-abers"` | -0.028 [-0.034, -0.022] | -0.034 | **-0.017** | -0.0029 | -0.016 | 4 |
+| `"platt"` | -0.027 [-0.034, -0.021] | -0.034 | -0.017 | -0.0030 | -0.015 | 1 |
+| `"auto"` | -0.027 [-0.033, -0.021] | -0.032 | -0.017 | -0.0033 | -0.018 | 8 |
+| `"temperature"` | -0.021 [-0.026, -0.017] | -0.028 | -0.008 | -0.0018 | -0.010 | 16 |
+| `"isotonic"` | -0.012 [-0.021, -0.004] | -0.008 | -0.015 | -0.0028 | **-0.019** | 54 |
+
+"Clearly worse" means a log loss more than 0.005 higher, for one dataset, size and model, averaged over the seeds. Beta calibration is the best or tied with the best at every size. Its one bad case is a logistic regression with 500 rows (0.0055 higher). Isotonic regression needs more rows: up to 1,000 rows its log loss was clearly worse in 30% to 50% of the cases, from 5,000 rows on in none.
 
 **Few positives.** Each fold has its own calibrator, because a calibrator must not see the rows it scores. These calibrators differ by chance, so calibration lowers the ranking of the training rows a little. What counts is the number of rows of the rarest class per calibrator:
 

@@ -75,9 +75,9 @@ class OOSCalibratedClassifier(
             of the fold models; no general model is trained.
         scoring: Metrics to compute on OOS folds.
         calibration_method: Calibration algorithm. One of:
-            - ``"beta"`` — Beta calibration: logistic regression without
+            - ``"beta"`` (default) — Beta calibration: logistic regression without
               penalty on ``[log(s), -log(1-s)]``. 3 parameters.
-            - ``"sigmoid"`` or ``"platt"`` (default) — Platt scaling:
+            - ``"sigmoid"`` or ``"platt"`` — Platt scaling:
               logistic regression without penalty on the log-odds of the
               score, with Platt's smoothed targets. 2 parameters.
             - ``"isotonic"`` — Isotonic regression. Non-parametric.
@@ -140,7 +140,7 @@ class OOSCalibratedClassifier(
         stratified: bool = True,
         verbose: int = 0,
         scoring: str | list[str] | dict[str, Any] | None = None,
-        calibration_method: str = "platt",
+        calibration_method: str = "beta",
         calibration_cv: str | int = "cross",
         group_col: str | None = None,
         strict: bool = True,

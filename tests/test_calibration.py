@@ -48,7 +48,7 @@ class TestBetaCalibration:
         preds = model.predict(X)
         assert set(np.unique(preds)) <= {0, 1}
 
-    def test_default_is_platt(self, binary_clf_small):
+    def test_default_is_beta(self, binary_clf_small):
         X, y = binary_clf_small
         model = OOSCalibratedClassifier(
             LogisticRegression(max_iter=1000),
@@ -56,9 +56,9 @@ class TestBetaCalibration:
             cv=3,
             random_state=0,
         )
-        assert model.calibration_method == "platt"
+        assert model.calibration_method == "beta"
         model.fit(X, y)
-        assert model.calibrators_[0][0] == "platt"
+        assert model.calibrators_[0][0] == "beta"
 
 
 class TestPlattCalibration:
