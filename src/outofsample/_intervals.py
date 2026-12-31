@@ -1,8 +1,8 @@
 """Conformal prediction intervals for regression.
 
 Provides ``OOSConformalRegressor`` which wraps an ``OOSRegressor`` and
-computes distribution-free prediction intervals using cross-conformal
-(CV+) nonconformity scores. Guarantees finite-sample marginal coverage.
+computes prediction intervals from the out-of-sample residuals
+(cross-conformal), or CV+ intervals for new rows.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     Shared by every conformal wrapper in the package so the quantile rule
     is defined in one place. Returns the exact conformal order statistic:
     the k-th smallest score with ``k = ceil((n+1)(1-alpha))``, which
-    guarantees marginal coverage ``>= 1-alpha``. When ``k > n`` (fewer than
-    ``1/alpha - 1`` scores) no finite quantile carries the guarantee and the
+    covers an exchangeable score with probability ``>= 1-alpha``. When ``k > n`` (fewer than
+    ``1/alpha - 1`` scores) no finite quantile reaches that and the
     result is ``inf``. NaN scores are ignored.
 
     Args:
@@ -79,8 +79,7 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
         return np.inf
     _low, k = conformal_ranks(n, alpha)
     if k > n:
-        # Capping at the largest score would silently break the
-        # finite-sample coverage guarantee
+        # Capping at the largest score would silently lower the coverage
         return np.inf
     # Exact order statistic; linear interpolation at level k/n would land
     # between the k-th and (k+1)-th scores (valid but wider)
@@ -202,10 +201,20 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
 class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
     """Cross-conformal prediction intervals for regression.
 
-    Wraps an ``OOSRegressor`` and computes distribution-free prediction
-    intervals using the OOS residuals as nonconformity scores. Provides
-    finite-sample marginal coverage guarantees without assumptions on
-    the data distribution or the base estimator.
+    Wraps an ``OOSRegressor`` and computes prediction intervals using the
+    OOS residuals as nonconformity scores, without an assumption about the
+    distribution of the errors.
+
+    The coverage of the default method is close to ``1 - alpha`` but not
+    guaranteed. New rows are predicted by the general model, while the
+    residuals come from the fold models. This is accurate for models that
+    change little when a fold is added to their training rows. It fails
+    when the number of rows is close to the number of features of an
+    unregularized model: 100 rows and 100 features give a linear regression
+    a coverage of 0.66 at ``alpha=0.1``. ``interval_method="cv_plus"``
+    covers at least ``1 - 2 * alpha`` of new rows for any model (up to a
+    term that shrinks with the number of rows; Barber et al., 2021). Both
+    need new rows from the same population as the training rows.
 
     Args:
         estimator: A scikit-learn-compatible regressor.
@@ -288,8 +297,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             normalize: If True, train a secondary model to predict residual
                 magnitude from features, then normalize nonconformity scores
                 by predicted difficulty. Produces adaptive-width intervals
-                (wider in noisy regions, tighter in clean regions) while
-                preserving the coverage guarantee.
+                (wider in noisy regions, tighter in clean regions) with
+                the same average coverage.
             normalize_estimator: Estimator for the residual predictor when
                 ``normalize=True``. Any sklearn regressor. Defaults to
                 ``ExtraTreesRegressor(n_estimators=50)`` with max_depth
@@ -590,7 +599,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             warnings.warn(
                 f"Some conformal calibration sets have fewer than 1/alpha - 1 = "
                 f"{1 / self.alpha - 1:.0f} residuals; the affected intervals are "
-                "infinite (the finite-sample guarantee admits no finite margin). "
+                "infinite (so few residuals cannot show how large the margin must be). "
                 "Use a larger alpha, fewer sub-folds or more data.",
                 UserWarning,
                 stacklevel=3,
@@ -792,9 +801,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         """Compute the conformal quantile with finite-sample correction.
 
         Returns the exact conformal order statistic: the k-th smallest
-        residual with ``k = ceil((n+1)(1-alpha))``, which guarantees
-        marginal coverage >= 1-alpha. When ``k > n`` (fewer than
-        ``1/alpha - 1`` residuals) no finite quantile carries the guarantee
+        residual with ``k = ceil((n+1)(1-alpha))``. When ``k > n`` (fewer than
+        ``1/alpha - 1`` residuals) no finite quantile is large enough
         and the margin is infinite.
 
         Args:
@@ -953,7 +961,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
     def predict_interval(
         self, X: Any, *, ids: Any | None = None, alpha: float | None = None
     ) -> np.ndarray:
-        """Predict intervals [lower, upper] with coverage guarantee.
+        """Predict intervals [lower, upper] that aim at a coverage of ``1 - alpha``.
 
         Args:
             X: Input data.

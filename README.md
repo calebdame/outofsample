@@ -158,7 +158,7 @@ Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-fol
 
 ## Conformal Prediction Intervals
 
-Distribution-free prediction intervals with finite-sample coverage guarantees:
+Prediction intervals from out-of-sample errors, without an assumption about the distribution of the errors. The coverage is close to `1 - alpha`, but not guaranteed: see [How far the coverage holds](#how-far-the-coverage-holds).
 
 ```python
 from outofsample import OOSConformalRegressor
@@ -172,7 +172,7 @@ model = OOSConformalRegressor(
 model.fit(X, y)
 
 intervals = model.predict_interval(X)  # (n, 2): [lower, upper]
-model.coverage(X, y)                   # verify ~90%
+model.coverage(X, y)                   # out-of-sample for training rows, ~90%
 model.interval_width(X)                # per-sample widths
 
 model.predict_interval(X, alpha=0.05)  # any alpha at predict time — no refit
@@ -187,12 +187,22 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 | `normalize` | Adaptive widths via OOS residual prediction |
 | `symmetric` | `False` for independent upper/lower scaling |
 | `conformal_cv` | `"cross"`, `"hybrid"`, or int for sub-fold quantiles |
-| `mondrian` | Bin-conditional coverage: `"difficulty"` or a feature column — coverage holds within each bin |
+| `mondrian` | `"difficulty"` or a feature column: one margin per bin, so that the coverage is close to `1 - alpha` within each bin |
 | `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+ for new rows; jackknife+ via `cv="loo"`). Training rows always get intervals from the model that held them out |
+
+### How far the coverage holds
+
+The interval of a new row is centered on the general model, and its width comes from the errors of the fold models. That is fair when a model trained on all rows errs about as much as one trained on `(K-1)/K` of them, which is the normal case. It fails when the number of rows is close to the number of features of a model without regularization: a linear regression with 100 rows and 100 features covers 66% of new rows at a target of 90%. More rows, regularization or more folds solve it.
+
+- `interval_method="cv_plus"` covers at least `1 - 2 * alpha` of new rows for any model and any number of rows (up to a small term that shrinks with the number of rows; Barber et al., 2021), and about `1 - alpha` in practice. It is slower, because each fold model predicts each new row.
+- Every method needs new rows that come from the same population as the training rows. No method covers drift.
+- Check it on your data: `coverage(X_new, y_new)` with rows that were not used in `fit`.
+
+The same holds for quantile regression and prediction sets below, which use the general model for new rows too.
 
 ## Conformalized Quantile Regression
 
-Adaptive intervals from quantile models, with the conformal coverage guarantee (Romano et al., 2019). Lower (`alpha/2`) and upper (`1 - alpha/2`) quantile models are fitted out-of-sample on shared folds and their band is widened or shrunk by the conformal quantile of the OOS scores `max(q_lo - y, y - q_hi)`:
+Adaptive intervals from quantile models, made reliable with a conformal margin (Romano et al., 2019). Lower (`alpha/2`) and upper (`1 - alpha/2`) quantile models are fitted out-of-sample on shared folds and their band is widened or shrunk by the conformal quantile of the OOS scores `max(q_lo - y, y - q_hi)`:
 
 ```python
 from outofsample import OOSConformalQuantileRegressor
@@ -207,11 +217,11 @@ model.predict_interval(X)        # (n, 2), widths follow the local noise level
 model.coverage(X, y)
 ```
 
-The quantile level is set automatically for `GradientBoostingRegressor`, `HistGradientBoostingRegressor`, `QuantileRegressor`, LightGBM, XGBoost and CatBoost regressors (also as the last step of an sklearn `Pipeline`); otherwise pass `quantile_param` or explicit `lower_estimator` / `upper_estimator`. `symmetric=False` conformalizes the two tails separately. `predict_interval(X, alpha=...)` accepts any alpha (the margin is recomputed from the stored scores, so coverage holds), but the quantile models stay at the fitted levels, so refit for the tightest intervals at a very different alpha. `predict` returns the interval midpoint.
+The quantile level is set automatically for `GradientBoostingRegressor`, `HistGradientBoostingRegressor`, `QuantileRegressor`, LightGBM, XGBoost and CatBoost regressors (also as the last step of an sklearn `Pipeline`); otherwise pass `quantile_param` or explicit `lower_estimator` / `upper_estimator`. `symmetric=False` conformalizes the two tails separately. `predict_interval(X, alpha=...)` accepts any alpha (the margin is recomputed from the stored scores, so the coverage stays close to the target), but the quantile models stay at the fitted levels, so refit for the tightest intervals at a very different alpha. `predict` returns the interval midpoint.
 
 ## Conformal Prediction Sets (Classification)
 
-Sets of labels that contain the true class with probability at least `1 - alpha`, built from out-of-sample probabilities:
+Sets of labels that contain the true class with a probability of about `1 - alpha`, built from out-of-sample probabilities:
 
 ```python
 from outofsample import OOSConformalClassifier
@@ -231,7 +241,7 @@ model.coverage(X, y, alpha=0.05)          # any alpha at predict time, no refit
 |---|---|
 | `method` | `"aps"` (adaptive prediction sets: the smallest group of top labels whose mass reaches the threshold), `"raps"` (APS + rank penalty `lam * max(0, rank - k_reg)`, trims large sets), `"lac"` (`1 - p_y`, smallest average sets) |
 | `randomized` | Randomized APS/RAPS scores for exact rather than conservative coverage. The draw of a row depends on `random_state` and its ID, so scoring rows alone or in a batch gives the same sets |
-| `mondrian` | `"class"` for class-conditional coverage: every true class is covered at `1 - alpha` |
+| `mondrian` | `"class"` for class-conditional coverage: the coverage of every class is close to `1 - alpha` |
 | `allow_empty` | `False` (default) replaces an empty set with the most probable label |
 
 Both wrappers follow the package's routing: training IDs use the fold models that held them out and a conformal quantile from the other folds' scores; unseen IDs use the general models and the quantile of all scores. Both work as the final step of `OOSPipeline` and with `save_model` / `load_model`.
@@ -520,7 +530,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 - If a feature of a training row changes, for example because the age was updated, the row counts as new and is scored by the general model, which was trained on the old version of it.
 - If you have stable labels, use them: an `id_col`, or `ids=df.index`.
 
-Conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals — no finite margin carries the coverage guarantee there; `fit` warns when it happens.
+Conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals — so few residuals cannot show how large the margin must be; `fit` warns when it happens.
 
 ## Leakage gotchas
 

@@ -1,9 +1,9 @@
 """Conformal prediction sets for classification.
 
 Provides ``OOSConformalClassifier``, which turns the out-of-sample class
-probabilities of an ``OOSClassifier`` into prediction sets with a
-finite-sample coverage guarantee: the set contains the true label with
-probability at least ``1 - alpha``. Supports the LAC, APS (Romano, Sesia &
+probabilities of an ``OOSClassifier`` into prediction sets that contain
+the true label with a probability of about ``1 - alpha`` (see
+``OOSConformalRegressor`` for the conditions). Supports the LAC, APS (Romano, Sesia &
 Candes, 2020) and RAPS (Angelopoulos et al., 2021) scores, randomized or
 not, and class-conditional (Mondrian) coverage.
 """

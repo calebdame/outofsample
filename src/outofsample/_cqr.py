@@ -3,8 +3,8 @@
 Provides ``OOSConformalQuantileRegressor``, which fits out-of-sample
 lower and upper quantile models on shared folds and conformalizes their
 band with cross-conformal scores (Romano, Patterson & Candes, 2019).
-Intervals adapt to local noise through the quantile models while keeping
-the finite-sample marginal coverage guarantee of conformal prediction.
+Intervals adapt to local noise through the quantile models, and the
+conformal margin corrects their average coverage.
 """
 
 from __future__ import annotations
@@ -86,8 +86,8 @@ class OOSConformalQuantileRegressor(
     ``E = max(q_lo(x) - y, y - q_hi(x))`` and the interval for a new row is
     ``[q_lo(x) - Q, q_hi(x) + Q]``, where ``Q`` is the conformal quantile of
     the scores. Widths follow the quantile models (wider where the data is
-    noisier), and coverage is guaranteed like any split/cross-conformal
-    method.
+    noisier). The coverage is close to ``1 - alpha`` under the same
+    conditions as for ``OOSConformalRegressor``.
 
     Routing follows the package's out-of-sample rule: training IDs use the
     quantile models of the fold that held them out and a ``Q`` computed
@@ -144,7 +144,7 @@ class OOSConformalQuantileRegressor(
     Note:
         ``predict_interval`` accepts any ``alpha`` at predict time: the
         margin is recomputed from the stored scores, so the coverage
-        guarantee holds for that alpha. The quantile models themselves stay
+        is close to the target for that alpha. The quantile models themselves stay
         at the fitted levels, so intervals for an alpha far from the fitted
         one are valid but less efficient (refit for the best widths).
 
