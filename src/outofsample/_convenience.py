@@ -101,6 +101,9 @@ def predict_oos(
     }
 
     if "probabilities" in oos:
-        result["probabilities"] = oos["probabilities"][sort_order]
+        probs = oos["probabilities"]
+        result["probabilities"] = (
+            [p[sort_order] for p in probs] if isinstance(probs, list) else probs[sort_order]
+        )
 
     return result

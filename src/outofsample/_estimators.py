@@ -27,7 +27,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
-from ._prediction import align_proba, dispatch_predict, routing_stats
+from ._prediction import align_output, dispatch_predict, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import (
     has_duplicate_ids,
@@ -67,6 +67,22 @@ def split_groups_message(n_split: int) -> str:
 def _last_step(model: Any) -> Any:
     """The model itself, or the last step of a scikit-learn pipeline."""
     return model[-1] if isinstance(model, Pipeline) else model
+
+
+def unique_classes(y: np.ndarray) -> Any:
+    """Sorted labels; one array per output for multi-output targets."""
+    if y.ndim == 1:
+        return np.unique(y)
+    return [np.unique(column) for column in y.T]
+
+
+def stack_probabilities(blocks: list[Any]) -> Any:
+    """Join the probabilities of all folds, per output for multi-output models."""
+    if not blocks:
+        return None
+    if isinstance(blocks[0], list):
+        return [np.vstack(output) for output in zip(*blocks, strict=True)]
+    return np.vstack(blocks)
 
 
 class _OOSBase(WrapperTagsMixin, BaseEstimator):
@@ -262,12 +278,12 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         # Set classes_ for classifiers
         if is_clf:
-            self.classes_ = np.unique(y_arr)
+            self.classes_ = unique_classes(y_arr)
 
         # Resolve scoring once for all folds
         resolved_scoring = resolve_scoring(self.scoring, is_clf, strict=self.strict)
-        # Full label set for fold metrics (single-output classification only)
-        metric_classes = self.classes_ if is_clf and y_arr.ndim == 1 else None
+        # Full label set for fold metrics
+        metric_classes = self.classes_ if is_clf else None
 
         # X_features is always a DataFrame (extract_ids_and_features converts);
         # slicing it directly preserves feature names and avoids a full copy
@@ -336,8 +352,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
                 prob_preds = model.predict_proba(X_oos)
                 # Fold models trained on splits missing a rare class output
                 # fewer columns — align to the full class set
-                if not isinstance(prob_preds, list) and hasattr(model, "classes_"):
-                    prob_preds = align_proba(prob_preds, model.classes_, self.classes_)
+                prob_preds = align_output(prob_preds, "predict_proba", model, self.classes_)
 
             per_fold_metrics.append(
                 compute_fold_metrics(
@@ -382,7 +397,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         if all_true:
             y_true_all = np.concatenate(all_true)
             y_pred_all = np.concatenate(all_pred)
-            y_prob_all = np.vstack(all_prob) if all_prob else None
+            y_prob_all = stack_probabilities(all_prob)
             overall_metrics = compute_fold_metrics(
                 y_true_all, y_pred_all, y_prob_all, is_clf, resolved_scoring, classes=metric_classes
             )
@@ -476,7 +491,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         assert y_arr is not None
         is_clf = is_classifier(self.estimator)
         resolved_scoring = resolve_scoring(self.scoring, is_clf, strict=self.strict)
-        metric_classes = self.classes_ if is_clf and y_arr.ndim == 1 else None
+        metric_classes = self.classes_ if is_clf else None
         per_fold: list[dict[str, Any]] = []
         all_true, all_pred, all_prob = [], [], []
         for model, rows in zip(self.models_, fold_rows, strict=True):
@@ -489,8 +504,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             prob = None
             if is_clf and hasattr(model, "predict_proba"):
                 prob = model.predict_proba(X_oos)
-                if not isinstance(prob, list) and hasattr(model, "classes_"):
-                    prob = align_proba(prob, model.classes_, self.classes_)
+                prob = align_output(prob, "predict_proba", model, self.classes_)
             per_fold.append(
                 compute_fold_metrics(
                     y_arr[rows], preds, prob, is_clf, resolved_scoring, classes=metric_classes
@@ -505,7 +519,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             overall = compute_fold_metrics(
                 np.concatenate(all_true),
                 np.concatenate([p for p in all_pred if len(p)]),
-                np.vstack(all_prob) if all_prob else None,
+                stack_probabilities(all_prob),
                 is_clf,
                 resolved_scoring,
                 classes=metric_classes,
@@ -514,9 +528,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         self._oos_raw_preds_ = all_pred
         if all_prob and any(len(r) == 0 for r in fold_rows):
             # Keep one block per fold so blocks line up with the fold indices
-            n_cls = all_prob[0].shape[1]
+            first = all_prob[0]
+            empty = [p[:0] for p in first] if isinstance(first, list) else first[:0]
             it = iter(all_prob)
-            all_prob = [np.empty((0, n_cls)) if len(rows) == 0 else next(it) for rows in fold_rows]
+            all_prob = [empty if len(rows) == 0 else next(it) for rows in fold_rows]
         self._oos_raw_probs_ = all_prob if all_prob else None
 
     def refresh(
@@ -673,7 +688,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         Returns:
             Dict with keys ``"ids"``, ``"predictions"``, ``"fold_indices"``,
-            and optionally ``"probabilities"``.
+            and optionally ``"probabilities"`` (a list with one matrix per
+            output for multi-output classifiers).
 
         Raises:
             ValueError: If called on a loaded model (predictions not persisted).
@@ -691,7 +707,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             "fold_indices": np.repeat(np.arange(len(self.models_)), fold_lengths),
         }
         if self._oos_raw_probs_ is not None:
-            result["probabilities"] = np.vstack(self._oos_raw_probs_)
+            result["probabilities"] = stack_probabilities(self._oos_raw_probs_)
         return result
 
 

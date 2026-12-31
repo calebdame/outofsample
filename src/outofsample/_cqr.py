@@ -407,9 +407,15 @@ class OOSConformalQuantileRegressor(
         Returns:
             Array of shape ``(n_samples,)``.
         """
-        intervals = self.predict_interval(X, ids=ids)
         with np.errstate(invalid="ignore"):
-            return intervals.mean(axis=1)
+            middle = self.predict_interval(X, ids=ids).mean(axis=1)
+        unbounded = ~np.isfinite(middle)
+        if unbounded.any():
+            # Infinite margins have no midpoint: use the quantile models' own
+            q_lo = self.lower_regressor_.predict(X, ids=ids)
+            q_hi = self.upper_regressor_.predict(X, ids=ids)
+            middle[unbounded] = (0.5 * (q_lo + q_hi))[unbounded]
+        return middle
 
     def coverage(
         self, X: Any, y: Any, *, ids: Any | None = None, alpha: float | None = None

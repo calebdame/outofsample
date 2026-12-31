@@ -29,6 +29,7 @@ import platform
 import re
 import shutil
 import tempfile
+import warnings
 from collections.abc import Iterable
 from importlib import metadata
 from pathlib import Path
@@ -149,7 +150,7 @@ _AUTO_TRUSTED_PREFIX = "outofsample."
 # Files and directories save_model writes into an artifact directory
 _ARTIFACT_NAME = re.compile(
     r"metadata\.json|bag_data\.npz|(id_map|group_map)\.npz"
-    r"|(id_map|group_map|cv|random_state|fold_\d+|general_model|state|bags|bag_ids|fold_chains)"
+    r"|(id_map|group_map|cv|random_state|scoring|fold_\d+|general_model|state|bags|bag_ids|fold_chains)"
     r"\.(joblib|skops)"
     r"|inner|inner_upper|propensity|final|step_\d+|residual_predictor(_upper|_lower)?"
 )
@@ -382,28 +383,27 @@ def _resolve_artifact_dir(path: str | Path, name: str | None, version: str | Non
     if version is not None:
         base = base / version
 
-    # If no name/version, try to find the only subdirectory structure
-    if name is None and version is None and not (base / "metadata.json").exists():
-        candidates = [
-            p
-            for p in base.rglob("metadata.json")
-            # Nested component dirs of composite artifacts are not roots
-            if not _is_nested_component(p, base)
-        ]
-        if len(candidates) == 1:
-            base = candidates[0].parent
-        elif len(candidates) > 1:
-            raise ValueError(f"Multiple models found under {path}. Specify name and version.")
-        else:
-            raise FileNotFoundError(f"No metadata.json found under {path}")
-    return base
+    if (base / "metadata.json").exists():
+        return base
+    found = sorted(
+        p.parent for p in base.rglob("metadata.json") if not _is_nested_component(p.parent, base)
+    )
+    if not found:
+        raise FileNotFoundError(f"No metadata.json found under {base}")
+    if len(found) > 1:
+        names = [str(p.relative_to(base)) for p in found]
+        raise ValueError(f"Multiple models found under {base}: {names}. Specify name and version.")
+    return found[0]
 
 
-def _is_nested_component(meta_path: Path, root: Path) -> bool:
-    """True if a metadata.json belongs to a nested component of a composite."""
-    reserved = {"inner", "inner_upper", "final", "propensity"}
-    parts = meta_path.parent.relative_to(root).parts
-    return any(p in reserved or p.startswith(("step_", "residual_predictor")) for p in parts)
+def _is_nested_component(directory: Path, root: Path) -> bool:
+    """True if a directory below ``root`` is a component of a composite artifact."""
+    parent = directory.parent
+    while parent != root and root in parent.parents:
+        if (parent / "metadata.json").exists():
+            return True
+        parent = parent.parent
+    return False
 
 
 # ----------------------------------------------------------------------
@@ -523,7 +523,22 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     if stored_random_state:
         store.dump(model.random_state, save_dir, "random_state")
 
+    names_only = not isinstance(model.scoring, dict) or all(
+        isinstance(metric, str) for metric in model.scoring.values()
+    )
+    if not names_only:
+        if store.serializer == "joblib":
+            store.dump(model.scoring, save_dir, "scoring")
+        else:
+            warnings.warn(
+                "Metric functions in scoring are not saved with format='skops'; the loaded "
+                "model uses the default metrics.",
+                UserWarning,
+                stacklevel=4,
+            )
+
     meta: dict[str, Any] = {
+        "scoring": model.scoring if names_only else None,
         "estimator_type": _get_estimator_type(model),
         "id_col": model.id_col,
         "cv": int(model.cv) if isinstance(model.cv, numbers.Integral) else None,
@@ -541,7 +556,10 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     if hasattr(model, "feature_names_in_"):
         meta["feature_names_in"] = np.asarray(model.feature_names_in_).tolist()
     if hasattr(model, "classes_"):
-        meta["classes"] = model.classes_.tolist()
+        if isinstance(model.classes_, list):  # one array per output
+            meta["output_classes"] = [c.tolist() for c in model.classes_]
+        else:
+            meta["classes"] = model.classes_.tolist()
     if hasattr(model, "_oos_complete_"):
         # Fingerprints that let refresh() skip unchanged fold models
         meta["refresh_state"] = {
@@ -627,6 +645,10 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
             strict=meta.get("strict", True),
         )
 
+    obj.scoring = meta.get("scoring")
+    if store.exists(base, "scoring"):
+        obj.scoring = store.load(base, "scoring")
+
     # Restore fitted state
     obj.general_model_ = general_model
     obj.n_features_in_ = meta["n_features_in"]
@@ -635,6 +657,8 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
         obj.feature_names_in_ = np.asarray(meta["feature_names_in"], dtype=object)
     if "classes" in meta:
         obj.classes_ = np.array(meta["classes"])
+    if "output_classes" in meta:
+        obj.classes_ = [np.array(c) for c in meta["output_classes"]]
 
     # ID mapping — npz arrays
     id_map_path = base / "id_map.npz"

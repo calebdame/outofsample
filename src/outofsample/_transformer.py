@@ -16,6 +16,7 @@ from sklearn.base import MetaEstimatorMixin, TransformerMixin, clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import _OOSBase
+from ._prediction import assemble
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import id_keys
 from ._rows import fit_rows
@@ -26,6 +27,24 @@ from ._validation import (
     string_feature_names,
     validate_target,
 )
+
+
+def _dense_2d(out: Any) -> np.ndarray:
+    """Transformer output (array, sparse matrix or frame) as a dense 2-D array."""
+    out = np.asarray(out.toarray() if sparse.issparse(out) else out)
+    return out.reshape(-1, 1) if out.ndim == 1 else out
+
+
+def _in_row_order(n_samples: int, parts: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    """Assemble the folds; NaN marks rows that a partial splitter never held out."""
+    held_out = np.zeros(n_samples, dtype=bool)
+    for rows, _out in parts:
+        held_out[rows] = True
+    if not held_out.all():
+        missing = np.flatnonzero(~held_out)
+        dtype = float if parts[0][1].dtype.kind in "biuf" else object
+        parts = [*parts, (missing, np.full((len(missing), parts[0][1].shape[1]), np.nan, dtype))]
+    return assemble(n_samples, parts)
 
 
 class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
@@ -178,7 +197,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         self.oos_index_ = []
         self.train_ids_ = []
 
-        oos_transforms_result: np.ndarray | None = None
+        parts: list[tuple[np.ndarray, np.ndarray]] = []
         train_indices: list[np.ndarray] = []
 
         for fold, (train_idx, oos_idx) in enumerate(iterator):
@@ -200,19 +219,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             self.oos_index_.append(oos_idx)
             self.id_to_fold_.update(dict.fromkeys(id_keys(fold_oos_ids), fold))
 
-            # OOS transform — write directly to pre-allocated array
-            oos_transformed = model.transform(X_oos)
-            # Sparse outputs (e.g. OneHotEncoder) are densified for assembly
-            if sparse.issparse(oos_transformed):
-                oos_transformed = oos_transformed.toarray()
-            oos_transformed = np.asarray(oos_transformed)
-            if oos_transformed.ndim == 1:
-                oos_transformed = oos_transformed.reshape(-1, 1)
-            if oos_transforms_result is None:
-                # NaN marks rows a partial splitter never held out (instead of
-                # uninitialized memory)
-                oos_transforms_result = np.full((n_samples, oos_transformed.shape[1]), np.nan)
-            oos_transforms_result[oos_idx] = oos_transformed
+            parts.append((oos_idx, _dense_2d(model.transform(X_oos))))
 
         oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
@@ -233,7 +240,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         else:
             self.general_model_.fit(X_features, **fit_params)
 
-        self._oos_transforms_ = oos_transforms_result
+        self._oos_transforms_ = _in_row_order(n_samples, parts)
 
         # Empty cv_results_ for compatibility
         self.cv_results_ = {"overall": {}, "folds": []}
@@ -287,21 +294,12 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         self, X_features: pd.DataFrame, y_arr: np.ndarray | None, fold_rows: list[np.ndarray]
     ) -> None:
         """Recompute the cached OOS transforms after ``refresh``."""
-        result: np.ndarray | None = None
-        n = len(X_features)
-        for model, rows in zip(self.models_, fold_rows, strict=True):
-            if len(rows) == 0:
-                continue
-            out = model.transform(X_features.iloc[rows])
-            if sparse.issparse(out):
-                out = out.toarray()
-            out = np.asarray(out)
-            if out.ndim == 1:
-                out = out.reshape(-1, 1)
-            if result is None:
-                result = np.full((n, out.shape[1]), np.nan)
-            result[rows] = out
-        self._oos_transforms_ = result
+        parts = [
+            (rows, _dense_2d(model.transform(X_features.iloc[rows])))
+            for model, rows in zip(self.models_, fold_rows, strict=True)
+            if len(rows)
+        ]
+        self._oos_transforms_ = _in_row_order(len(X_features), parts)
         self.cv_results_ = {"overall": {}, "folds": [{} for _ in fold_rows]}
 
     def fit_transform(

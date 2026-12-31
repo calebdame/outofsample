@@ -24,6 +24,12 @@
 - `drift_report` finds shifts of columns dominated by one value. A constant that changed from 0 to 7 had a PSI of 0
 - Predicted string labels are no longer cut to the longest label the first fold model knows (after a `refresh` with a longer new class)
 - Randomized APS and RAPS draw one number per ID instead of one per position in the batch. Rows scored one at a time all got the same draw, which broke the coverage (0.80 instead of 0.90 for one seed). `random_state=None` picks a random seed and `RandomState` objects work
+- `sample_weight` reaches the calibrators of `OOSCalibratedClassifier`. They were fitted without weights and undid their effect
+- Multi-output classifiers work with folds of different sizes, have one array of class labels per output, and return OOS probabilities as a list like `predict_proba`. Multi-output regressors and classifiers get metrics, averaged over the outputs
+- `decision_function` works when a fold misses a rare class, and calibration works when a calibration set has only one class
+- `OOSTransformer` accepts transformers with string or pandas output. Folds with different numbers of output columns raise an error that names the problem
+- `load_model(path, name=...)` finds the only version, and models saved under names such as `"final"` can be found. Loaded models keep `scoring`
+- Conformal ranks are no longer one too high through rounding (e.g. n=9, alpha=0.7), and `OOSConformalQuantileRegressor.predict` returns the midpoint of the quantile models where the interval is infinite, not NaN
 
 ### Changed
 
@@ -44,6 +50,8 @@
   - `mondrian` names a column of `X`, not a column of the transformed data
   - Pipelines saved by 1.1.0 still load and predict as before, but cannot be saved again
 - `OOSConformalClassifier` scores a label with the probability ranked above it, without its own probability, when `randomized=False` (APS and RAPS). Coverage stays guaranteed and the sets get much smaller for confident models: a label with probability 1 used to have the worst possible score, so random forests got sets of nearly all classes
+- `scoring="log_loss"` reports the log loss itself, not its negative (use `"neg_log_loss"` for that)
+- With explicit `ids=`, a column named `id_col` in `X` is dropped and not used as a feature
 
 ## 1.1.0 (2026-12-04)
 

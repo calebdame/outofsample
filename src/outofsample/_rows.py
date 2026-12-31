@@ -42,6 +42,14 @@ def _has_index_ids(X: Any) -> bool:
 
 def _split(X: Any, est: Any, ids: Any | None, *, use_index: bool) -> Rows:
     """Separate IDs, groups and features."""
+    if (
+        ids is not None
+        and isinstance(est.id_col, str)
+        and est.id_col in X.columns
+        # Models fitted by 1.1.0 were trained with the column as a feature
+        and est.id_col not in getattr(est, "feature_names_in_", ())
+    ):
+        X = X.drop(columns=[est.id_col])
     if ids is None and est.id_col is None:
         X = to_dataframe(X)
         ids = as_id_array(X.index.to_numpy()) if use_index else np.arange(len(X))
