@@ -19,6 +19,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
 from ._intervals import cross_conformal_quantiles
+from ._routing import route_ids
 from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
 
 _METHODS = ("lac", "aps", "raps")
@@ -337,8 +338,7 @@ class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator)
             per_fold, general = self.quantiles_, self.general_quantile_
         else:
             per_fold, general = self._thresholds(alpha)
-        id_to_fold = self.oos_classifier_.id_to_fold_
-        folds = np.array([id_to_fold.get(id_, -1) for id_ in id_array], dtype=int)
+        folds = route_ids(self.oos_classifier_.id_to_fold_, id_array)
         # The last entry of the table is the general threshold (fold -1)
         if self.mondrian is None:
             thresholds = np.append(np.asarray(per_fold, dtype=float), general)[folds][:, None]

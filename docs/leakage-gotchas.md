@@ -68,8 +68,8 @@ analysis.
 **With outofsample:** `predict` routes every training ID to the fold model that
 held it out; only IDs never seen in training go to the general model. Under
 `strict=True`, prediction IDs whose type cannot match the training IDs (`"1"`
-vs `1`) raise, because every lookup would miss and training rows would be
-scored in-sample.
+vs `1`), missing IDs and float IDs too large to be exact raise, because the
+lookup would miss and training rows would be scored in-sample.
 
 ### 4. Stacking on in-sample predictions
 

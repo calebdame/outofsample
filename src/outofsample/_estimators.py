@@ -27,6 +27,7 @@ from sklearn.utils.validation import check_is_fitted
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, dispatch_predict
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
+from ._routing import has_duplicate_ids, id_keys, ids_as_groups, migrate_fitted_state
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -34,6 +35,7 @@ from ._validation import (
     reset_fitted_state,
     slice_fit_params,
     string_feature_names,
+    training_id_kind,
     validate_target,
 )
 
@@ -112,6 +114,10 @@ class _OOSBase(BaseEstimator):
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "general_model_")
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        migrate_fitted_state(self)
+
     def _integrity_issue(self, message: str) -> None:
         """Raise (strict) or warn about a broken out-of-sample guarantee."""
         if self.strict:
@@ -165,7 +171,7 @@ class _OOSBase(BaseEstimator):
             return _group_kfold(n_splits, self.random_state), groups
 
         # Auto-detect duplicate IDs → GroupKFold
-        if len(ids) != len(np.unique(ids)):
+        if has_duplicate_ids(ids):
             warnings.warn(
                 "Duplicate IDs detected. Using GroupKFold to keep duplicates "
                 "in the same fold. Set group_col explicitly to suppress this "
@@ -173,7 +179,7 @@ class _OOSBase(BaseEstimator):
                 UserWarning,
                 stacklevel=3,
             )
-            return _group_kfold(n_splits, self.random_state), ids
+            return _group_kfold(n_splits, self.random_state), ids_as_groups(ids)
 
         # No groups — standard splitting
         if _stratifiable():
@@ -217,7 +223,7 @@ class _OOSBase(BaseEstimator):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = self._validated_id_kind(id_array)
+        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
 
         # Extract group column if specified
         groups = None
@@ -311,7 +317,7 @@ class _OOSBase(BaseEstimator):
             self.oos_ids_.append(fold_oos_ids)
             self.oos_index_.append(oos_idx)
 
-            self.id_to_fold_.update(dict.fromkeys(fold_oos_ids.tolist(), fold))
+            self.id_to_fold_.update(dict.fromkeys(id_keys(fold_oos_ids), fold))
 
             # OOS predictions for metrics (use same format model was trained on)
             oos_y = y_arr[oos_idx]
@@ -424,7 +430,7 @@ class _OOSBase(BaseEstimator):
             ids_by_fold.setdefault(fold, []).append(id_)
         n_leaky = 0
         for fold, routed_ids in ids_by_fold.items():
-            train_set = set(self.train_ids_[fold].tolist())
+            train_set = set(id_keys(self.train_ids_[fold]))
             n_leaky += sum(id_ in train_set for id_ in routed_ids)
         if n_leaky:
             clean = False
@@ -545,18 +551,6 @@ class _OOSBase(BaseEstimator):
                 ``fit``, or a known ID/group would have to change fold.
         """
         return refresh_impl(self, X, y, ids=ids, strategy=strategy, fit_params=fit_params)
-
-    @staticmethod
-    def _validated_id_kind(id_array: np.ndarray) -> str:
-        """Kind of the training IDs; mixed-type IDs cannot be routed reliably."""
-        kind = id_kind(id_array)
-        if kind == "mixed":
-            types = sorted({type(v).__name__ for v in id_array.tolist()})
-            raise ValueError(
-                f"IDs mix several types ({', '.join(types)}). Fold routing matches IDs "
-                "by value and type, so use a single ID type (e.g. convert all IDs to str)."
-            )
-        return kind
 
     def _training_id_kind(self) -> str:
         """``id_kind`` of the training IDs (derived from id_to_fold_ for old artifacts)."""
@@ -780,7 +774,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
     general_model_ : estimator
         Model trained on all data.
     id_to_fold_ : dict
-        Mapping from ID to fold index.
+        Mapping from ID to fold index. Dates and datetimes are stored as
+        ``datetime.datetime`` keys (in UTC when time-zone-aware).
     classes_ : ndarray
         Unique class labels.
     cv_results_ : dict

@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.base import clone
 
+from ._routing import migrate_pipeline_state, route_ids
+
 
 def predict_oos(
     estimator: Any,
@@ -231,6 +233,10 @@ class OOSPipeline:
         self.strict = strict
         self.nested = nested
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        migrate_pipeline_state(self)
+
     def fit(self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any):
         """Fit all steps sequentially.
 
@@ -316,9 +322,9 @@ class OOSPipeline:
                     columns=[f"{name}_{i}" for i in range(X_transformed.shape[1])],
                 )
                 if self.id_col is not None and self.id_col in X_current.columns:
-                    X_next[self.id_col] = X_current[self.id_col].values
+                    X_next[self.id_col] = X_current[self.id_col].array
                 if self.group_col is not None and self.group_col in X_current.columns:
-                    X_next[self.group_col] = X_current[self.group_col].values
+                    X_next[self.group_col] = X_current[self.group_col].array
                 X_current = X_next
             else:
                 X_current = X_transformed
@@ -520,8 +526,7 @@ class OOSPipeline:
             )
             current = self._stage_frame(out, stage + 1)
 
-        id_to_fold = self.final_estimator_.id_to_fold_
-        fold_of = np.array([id_to_fold.get(id_, -1) for id_ in id_array])
+        fold_of = route_ids(self.final_estimator_.id_to_fold_, id_array)
         pieces: dict[int, np.ndarray] = {}
         for fold in np.unique(fold_of):
             rows = np.flatnonzero(fold_of == fold)
@@ -650,9 +655,9 @@ class OOSPipeline:
                     columns=[f"{name}_{i}" for i in range(X_transformed.shape[1])],
                 )
                 if self.id_col is not None and self.id_col in X_current.columns:
-                    X_next[self.id_col] = X_current[self.id_col].values
+                    X_next[self.id_col] = X_current[self.id_col].array
                 if self.group_col is not None and self.group_col in X_current.columns:
-                    X_next[self.group_col] = X_current[self.group_col].values
+                    X_next[self.group_col] = X_current[self.group_col].array
                 X_current = X_next
             else:
                 X_current = X_transformed

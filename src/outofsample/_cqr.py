@@ -19,6 +19,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSRegressor, _OOSBase
 from ._intervals import cross_conformal_quantiles
+from ._routing import route_ids
 from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
 
 
@@ -372,8 +373,7 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         else:
             margins = self._fold_margins(alpha)
 
-        id_to_fold = self.lower_regressor_.id_to_fold_
-        folds = np.array([id_to_fold.get(id_, -1) for id_ in id_array], dtype=int)
+        folds = route_ids(self.lower_regressor_.id_to_fold_, id_array)
 
         def _route(per_fold: np.ndarray, general: float) -> np.ndarray:
             table = np.append(np.asarray(per_fold, dtype=float), general)

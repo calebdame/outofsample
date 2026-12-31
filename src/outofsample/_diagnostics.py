@@ -17,6 +17,7 @@ from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._prediction import routing_stats
+from ._routing import route_ids
 from ._validation import check_id_kind, extract_ids_and_features, id_kind, validate_target
 
 _DEFAULT_ALPHAS = (0.01, 0.05, 0.10, 0.20, 0.32, 0.50)
@@ -233,18 +234,9 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     _X_features, id_array, _ = extract_ids_and_features(X, model.id_col, ids=ids)
     if lookup:
         check_id_kind(id_kind(list(lookup.keys())), id_array, strict=getattr(model, "strict", True))
-    if n_folds is None:
-        folds = np.fromiter(
-            (0 if id_ in lookup else -1 for id_ in id_array.tolist()),
-            dtype=np.int64,
-            count=len(id_array),
-        )
-    else:
-        folds = np.fromiter(
-            (lookup.get(id_, -1) for id_ in id_array.tolist()),
-            dtype=np.int64,
-            count=len(id_array),
-        )
+    folds = route_ids(lookup, id_array)
+    if n_folds is None:  # row numbers, not folds
+        folds = np.minimum(folds, 0)
     return routing_stats(folds, n_folds)
 
 

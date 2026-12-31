@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from ._routing import route_ids
+
 
 def align_proba(probs: np.ndarray, model_classes: np.ndarray, classes: np.ndarray) -> np.ndarray:
     """Align a probability matrix from a class-deficient model to the full class set.
@@ -111,7 +113,7 @@ def dispatch_predict(
     # Avoid materializing a full array copy for DataFrame input
     X_arr = np.asarray(X_features) if not is_df else None
     n_samples = len(X_features)
-    fold_indices = np.array([id_to_fold.get(id_, -1) for id_ in ids])
+    fold_indices = route_ids(id_to_fold, ids)
     unique_folds = np.unique(fold_indices)
     if routing is not None:
         routing.update(routing_stats(fold_indices, len(models)))

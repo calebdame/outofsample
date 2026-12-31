@@ -39,12 +39,13 @@ from sklearn.utils.validation import check_is_fitted
 from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
 from ._prediction import routing_stats
+from ._routing import id_keys, migrate_fitted_state, route_ids
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
-    id_kind,
     reset_fitted_state,
     string_feature_names,
+    training_id_kind,
 )
 
 _C_ESTIMATORS = ("e1", "e3", "quantile")
@@ -242,6 +243,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "c_")
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        migrate_fitted_state(self)
 
     # ------------------------------------------------------------------
     # Fit
@@ -824,6 +829,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 stacklevel=2,
             )
         X_features, id_array = self._prepare_features(X, ids)
+        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
         n = len(X_features)
         pos_rows = np.flatnonzero(labels == 1)
         unl_rows = np.flatnonzero(labels == 0)
@@ -852,7 +858,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         if never_oob.any():
             oob[never_oob] = True
         self._bag_oob_ = oob
-        self._bag_id_to_row_ = {id_: i for i, id_ in enumerate(id_array.tolist())}
+        self._bag_id_to_row_ = {key: i for i, key in enumerate(id_keys(id_array))}
         self.n_features_in_ = X_features.shape[1]
         feature_names = string_feature_names(X_features)
         if feature_names is not None:
@@ -872,10 +878,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         )  # (m, n_bags)
 
         use = np.ones_like(all_scores, dtype=bool)
-        for i, id_ in enumerate(id_array.tolist()):
-            row = self._bag_id_to_row_.get(id_)
-            if row is not None:
-                use[i] = self._bag_oob_[row]
+        rows = route_ids(self._bag_id_to_row_, id_array)
+        seen = rows >= 0
+        use[seen] = self._bag_oob_[rows[seen]]
 
         masked = np.where(use, all_scores, np.nan)
         scores = np.nanmean(masked, axis=1)
@@ -893,13 +898,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             corrected = self.pu_estimator_.predict_proba(X_features, ids=id_array)[:, 1]
             return {"scores": corrected, "ci": None, "corrected": corrected}
         X_features, id_array = self._prepare_features(X, ids)
-        check_id_kind(id_kind(list(self._bag_id_to_row_.keys())), id_array, strict=self.strict)
-        seen = np.fromiter(
-            (id_ in self._bag_id_to_row_ for id_ in id_array.tolist()),
-            dtype=bool,
-            count=len(id_array),
-        )
-        self._bag_last_routing_ = routing_stats(np.where(seen, 0, -1), None)
+        check_id_kind(self._id_kind_, id_array, strict=self.strict)
+        rows = route_ids(self._bag_id_to_row_, id_array)
+        self._bag_last_routing_ = routing_stats(np.where(rows >= 0, 0, -1), None)
         return self._bag_scores(X_features, id_array)
 
     # ------------------------------------------------------------------

@@ -8,10 +8,13 @@ the OOS estimators.
 from __future__ import annotations
 
 import datetime
+import warnings
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from ._routing import as_id_array
 
 
 def extract_ids_and_features(
@@ -50,7 +53,7 @@ def extract_ids_and_features(
         raise ValueError("X must not be empty")
 
     if ids is not None:
-        ids_arr = np.asarray(ids)
+        ids_arr = as_id_array(ids)
         if len(ids_arr) != len(X_df):
             raise ValueError(
                 f"ids length ({len(ids_arr)}) must match number of rows in X ({len(X_df)})"
@@ -198,28 +201,33 @@ def reset_fitted_state(estimator: Any) -> None:
         delattr(estimator, name)
 
 
-def _scalar_id_kind(value: Any) -> str:
-    """Kind of a single Python/numpy ID value (see ``id_kind``)."""
-    if isinstance(value, (bool, int, float, np.number, np.bool_)):
-        return "numeric"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, (datetime.datetime, datetime.date, np.datetime64)):
+def _type_id_kind(tp: type) -> str:
+    """Kind of the ID values of one Python/numpy type (see ``id_kind``)."""
+    # Temporal types first: np.timedelta64 is a subclass of np.signedinteger
+    if issubclass(tp, (datetime.date, np.datetime64)):
         return "datetime"
-    if isinstance(value, (datetime.timedelta, np.timedelta64)):
+    if issubclass(tp, (datetime.timedelta, np.timedelta64)):
         return "timedelta"
-    return type(value).__name__
+    if issubclass(tp, (bool, int, float, np.number, np.bool_)):
+        return "numeric"
+    if issubclass(tp, str):
+        return "string"
+    if issubclass(tp, bytes):
+        return "bytes"
+    return tp.__name__
 
 
 def id_kind(ids: Any) -> str:
     """Classify an ID collection by how its values hash and compare.
 
-    IDs are matched with dict lookups, so ``1``, ``1.0`` and ``np.int64(1)``
-    match each other, but ``"1"`` never matches ``1`` and a string never
-    matches a datetime. The returned kind captures exactly that:
-    ``"numeric"``, ``"string"``, ``"datetime"``, ``"timedelta"``, a type
-    name for other objects, or ``"mixed"`` when values of several kinds
-    are present.
+    IDs are matched with dict lookups on normalized keys (see
+    ``_routing.id_keys``), so ``1``, ``1.0`` and ``np.int64(1)`` match each
+    other, and so do dates and datetimes of any unit, but ``"1"`` never
+    matches ``1`` and a string never matches a datetime. The returned kind
+    captures exactly that: ``"numeric"``, ``"string"``, ``"bytes"``,
+    ``"datetime"``, ``"timezone-aware datetime"``, ``"timedelta"``, a type
+    name for other objects, or ``"mixed"`` when values of several kinds are
+    present. Missing values are ignored.
 
     Args:
         ids: Array-like of IDs.
@@ -227,46 +235,115 @@ def id_kind(ids: Any) -> str:
     Returns:
         The kind string.
     """
-    arr = np.asarray(ids)
-    kind = arr.dtype.kind
-    if kind in "biuf":
+    arr = as_id_array(ids)
+    kind = {"U": "string", "S": "bytes", "M": "datetime", "m": "timedelta"}.get(arr.dtype.kind)
+    if kind is not None:
+        return kind
+    if arr.dtype.kind in "biuf":
         return "numeric"
-    if kind in "US":
-        return "string"
-    if kind == "M":
-        return "datetime"
-    if kind == "m":
-        return "timedelta"
-    kinds = {_scalar_id_kind(v) for v in arr.ravel().tolist()}
+    values = arr.ravel()
+    values = values[~pd.isna(values)].tolist()
+    kinds = {_type_id_kind(t) for t in set(map(type, values))}
+    if "datetime" in kinds:
+        # Aware and naive datetimes never compare equal
+        kinds.remove("datetime")
+        kinds.update(
+            "timezone-aware datetime" if getattr(v, "tzinfo", None) is not None else "datetime"
+            for v in values
+            if _type_id_kind(type(v)) == "datetime"
+        )
     if len(kinds) == 1:
         return kinds.pop()
     return "mixed" if kinds else "numeric"
 
 
+def _id_value_issue(ids: np.ndarray) -> str | None:
+    """Describe ID values that cannot identify a row, or None if all can.
+
+    Missing IDs never match anything, and a float with more digits than its
+    type can hold no longer equals the integer it came from (integer ID
+    columns become ``float64`` when a missing value is added).
+    """
+    n_missing = int(np.count_nonzero(pd.isna(ids)))
+    if n_missing:
+        return (
+            f"{n_missing} of {len(ids)} IDs are missing (NaN, NaT or None), so the rows "
+            "cannot be matched to a fold and would be scored by the general model, which "
+            "may have been trained on them. Give every row an ID."
+        )
+    floats: Any = None
+    if ids.dtype.kind == "f":
+        floats, limit = ids, 2.0 ** (np.finfo(ids.dtype).nmant + 1)
+    elif ids.dtype.kind == "O":
+        floats = [v for v in ids.ravel().tolist() if isinstance(v, (float, np.floating))]
+        limit = 2.0**53
+    if floats is not None and len(floats) and np.max(np.abs(floats)) >= limit:
+        return (
+            f"IDs are floats of {limit:.0f} or more, which cannot represent every integer: "
+            "different IDs can become equal and the original integers no longer match. "
+            "Pass the IDs as integers or strings."
+        )
+    return None
+
+
+def _report(message: str, *, strict: bool) -> None:
+    if strict:
+        raise ValueError(message + " Pass strict=False to only warn.")
+    warnings.warn(message, UserWarning, stacklevel=5)
+
+
+def training_id_kind(ids: np.ndarray, *, strict: bool) -> str:
+    """Validate training IDs and return their kind.
+
+    Args:
+        ids: 1-D array of training IDs.
+        strict: Raise on missing or inexact IDs if True, otherwise warn.
+
+    Returns:
+        The kind string (see ``id_kind``).
+
+    Raises:
+        ValueError: If the IDs mix several kinds, or under ``strict`` if
+            some IDs are missing or are floats too large to be exact.
+    """
+    issue = _id_value_issue(ids)
+    if issue is not None:
+        _report(issue, strict=strict)
+    kind = id_kind(ids)
+    if kind == "mixed":
+        types = sorted({type(v).__name__ for v in ids.tolist()})
+        raise ValueError(
+            f"IDs mix several types ({', '.join(types)}). Fold routing matches IDs "
+            "by value and type, so use a single ID type (e.g. convert all IDs to str)."
+        )
+    return kind
+
+
 def check_id_kind(train_kind: str, ids: Any, *, strict: bool) -> None:
-    """Fail loudly when prediction IDs can never match the training IDs.
+    """Fail loudly when prediction IDs cannot match the training IDs.
 
     A type mismatch (e.g. string IDs at predict time for a model trained
     on integer IDs) makes every lookup miss, so every row — including
     training rows — would silently be scored by the general model, i.e.
-    in-sample.
+    in-sample. Missing IDs and floats too large to be exact are refused for
+    the same reason.
 
     Args:
         train_kind: ``id_kind`` of the training IDs.
         ids: Prediction IDs.
         strict: Raise ``ValueError`` if True, otherwise warn.
     """
-    pred_kind = id_kind(ids)
+    arr = as_id_array(ids)
+    issue = _id_value_issue(arr)
+    if issue is not None:
+        _report(issue, strict=strict)
+    pred_kind = id_kind(arr)
     if pred_kind == train_kind:
         return
-    message = (
+    _report(
         f"Prediction IDs are {pred_kind} but the model was trained with {train_kind} "
         "IDs, so no prediction ID can match a training ID: every row would be scored "
         "by the general model, which is in-sample for training rows. Convert the IDs "
-        "to the training type."
+        "to the training type.",
+        strict=strict,
     )
-    if strict:
-        raise ValueError(message + " Pass strict=False to only warn.")
-    import warnings
-
-    warnings.warn(message, UserWarning, stacklevel=4)

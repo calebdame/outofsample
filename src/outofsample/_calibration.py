@@ -27,6 +27,7 @@ from sklearn.model_selection import KFold
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
+from ._routing import id_keys, migrate_fitted_state, route_ids, route_subfolds
 from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
 
 _PLATT_ALIASES = frozenset({"sigmoid", "platt"})
@@ -142,6 +143,10 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_classifier_") and self.oos_classifier_.__sklearn_is_fitted__()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        migrate_fitted_state(self)
 
     @property
     def cv_results_(self) -> dict[str, Any]:
@@ -371,7 +376,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         self._calibration_mode_ = "cv_calibrate"
 
         # Build ID-to-(fold, sub_fold) mapping for predict-time routing
-        oos_ids = self.oos_classifier_.get_oos_predictions()["ids"]
+        oos_ids = id_keys(self.oos_classifier_.get_oos_predictions()["ids"])
         self._id_to_subfold_: dict[Any, tuple[int, int]] = {}
         for fold_i in range(n_folds):
             fold_mask = oos_fold_indices == fold_i
@@ -431,8 +436,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         Returns:
             Calibrated probabilities.
         """
-        id_to_fold = self.oos_classifier_.id_to_fold_
-        fold_indices = np.array([id_to_fold.get(id_, -1) for id_ in id_array])
+        fold_indices = route_ids(self.oos_classifier_.id_to_fold_, id_array)
         calibrated = np.empty_like(raw_probs)
 
         for fold in np.unique(fold_indices):
@@ -464,11 +468,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         calibrated = np.empty_like(raw_probs)
 
         # Build (fold, subfold) arrays for vectorized routing
-        fold_arr = np.full(len(id_array), -1, dtype=int)
-        sub_arr = np.full(len(id_array), -1, dtype=int)
-        for i, id_val in enumerate(id_array):
-            if id_val in self._id_to_subfold_:
-                fold_arr[i], sub_arr[i] = self._id_to_subfold_[id_val]
+        fold_arr, sub_arr = route_subfolds(self._id_to_subfold_, id_array)
 
         # Apply calibrators per (fold, subfold) group
         for fold_i, sub_fold_cals in enumerate(self._fold_cal_data_):
@@ -537,8 +537,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         raw_probs = self.oos_classifier_.predict_proba(X, ids=ids)[:, 1]
         _X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
 
-        id_to_fold = self.oos_classifier_.id_to_fold_
-        fold_indices = np.array([id_to_fold.get(id_, -1) for id_ in id_array])
+        fold_indices = route_ids(self.oos_classifier_.id_to_fold_, id_array)
         lower = np.empty(len(raw_probs))
         upper = np.empty(len(raw_probs))
         for fold in np.unique(fold_indices):

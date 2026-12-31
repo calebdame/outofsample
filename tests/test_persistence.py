@@ -1,5 +1,7 @@
 """Tests for save_model / load_model."""
 
+import uuid
+
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
@@ -487,15 +489,15 @@ class TestIdTypesRoundtrip:
 
     def test_switching_id_storage_removes_stale_map(self, tmp_path):
         """Re-saving to the same path must not leave the other id-map format behind."""
-        dt_ids = np.datetime64("2020-01-01") + np.arange(30).astype("timedelta64[D]")
-        X_dt, y_dt = _frame_with(dt_ids)
+        uuids = np.array([uuid.UUID(int=i) for i in range(30)], dtype=object)
+        X_uuid, y_uuid = _frame_with(uuids)
         X_int, y_int = _frame_with(np.arange(30))
-        m_dt = OOSClassifier(LogisticRegression(), id_col="id", cv=3).fit(X_dt, y_dt)
+        m_uuid = OOSClassifier(LogisticRegression(), id_col="id", cv=3).fit(X_uuid, y_uuid)
         m_int = OOSClassifier(LogisticRegression(), id_col="id", cv=3).fit(X_int, y_int)
         save_dir = save_model(m_int, tmp_path, name="m")
-        save_model(m_dt, tmp_path, name="m")
+        save_model(m_uuid, tmp_path, name="m")
         assert not (save_dir / "id_map.npz").exists()
-        assert load_model(tmp_path, name="m", version="v1").id_to_fold_ == m_dt.id_to_fold_
+        assert load_model(tmp_path, name="m", version="v1").id_to_fold_ == m_uuid.id_to_fold_
         save_model(m_int, tmp_path, name="m")
         assert not (save_dir / "id_map.joblib").exists()
         assert load_model(tmp_path, name="m", version="v1").id_to_fold_ == m_int.id_to_fold_

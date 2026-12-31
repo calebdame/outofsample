@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 from sklearn.utils.validation import check_is_fitted
 
+from ._routing import as_id_array, route_ids
+
 
 class SHAPWrapper:
     """Adapter exposing OOS models for SHAP explainability.
@@ -140,13 +142,11 @@ class SHAPWrapper:
             ) from err
 
         X_arr = np.asarray(X)
-        ids_arr = np.asarray(ids)
+        ids_arr = as_id_array(ids)
         if hasattr(self._oos, "_check_predict_ids"):
             self._oos._check_predict_ids(ids_arr)
-        id_to_fold = self._oos.id_to_fold_
-
         # Map each ID to its fold (-1 for unseen)
-        fold_indices = np.array([id_to_fold.get(id_, -1) for id_ in ids_arr])
+        fold_indices = route_ids(self._oos.id_to_fold_, ids_arr)
         unique_folds = np.unique(fold_indices)
 
         # Cache explainers to avoid expensive re-creation
