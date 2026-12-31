@@ -138,10 +138,9 @@ def test_refresh_adds_rows():
 def test_pipeline_of_several_steps():
     X, y = _frame([f"row{i}" for i in range(240)])
     steps = [("a", StandardScaler()), ("b", StandardScaler()), ("c", LogisticRegression())]
-    for nested in ("auto", True):
-        model = OOSPipeline(steps, id_col=None, random_state=0, nested=nested).fit(X, y)
-        full = model.predict_proba(X)
-        np.testing.assert_allclose(model.predict_proba(X.iloc[::-1]), full[::-1])
+    model = OOSPipeline(steps, id_col=None, random_state=0).fit(X, y)
+    full = model.predict_proba(X)
+    np.testing.assert_allclose(model.predict_proba(X.iloc[::-1]), full[::-1])
 
 
 def test_transformer():

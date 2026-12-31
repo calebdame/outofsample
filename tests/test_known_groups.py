@@ -43,9 +43,13 @@ MODELS = {
         lambda **k: OOSConformalRegressor(LinearRegression(), normalize=True, **k),
         lambda m, X: m.predict_interval(X),
     ),
-    "pipeline_nested": (
+    "pipeline_calibrated": (
         lambda **k: OOSPipeline(
-            [("s", StandardScaler()), ("t", LogisticRegression())], nested=True, **k
+            [
+                ("s", StandardScaler()),
+                ("t", OOSCalibratedClassifier(LogisticRegression(), calibration_cv=2)),
+            ],
+            **k,
         ),
         lambda m, X: m.predict_proba(X)[:, 1],
     ),

@@ -8,13 +8,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
 from outofsample import (
     OOSCalibratedClassifier,
     OOSClassifier,
-    OOSPipeline,
     OOSPUClassifier,
     OOSRegressor,
     OOSStackingRegressor,
@@ -282,19 +280,6 @@ class TestStateOfEarlierVersions:
         }
         migrate_fitted_state(model)
         np.testing.assert_array_equal(model.predict_proba(X), expected)
-
-    def test_pipeline_that_dropped_the_time_zone(self, tmp_path):
-        X, y = _frame(DAYS.tz_localize("America/New_York"))
-        pipe = OOSPipeline(
-            [("s", StandardScaler()), ("lr", LogisticRegression())], cv=3, random_state=0
-        ).fit(X, y)
-        expected = pipe.predict_proba(X)
-        final = pipe.final_estimator_
-        final.id_to_fold_ = {k.replace(tzinfo=None): v for k, v in final.id_to_fold_.items()}
-        final._id_kind_ = "datetime"
-        for restored in (pickle.loads(pickle.dumps(pipe)), load_model(save_model(pipe, tmp_path))):
-            np.testing.assert_array_equal(restored.predict_proba(X), expected)
-            assert restored.last_routing_["n_general"] == 0
 
     @pytest.mark.parametrize(
         "ids", [np.arange(N), np.array([str(uuid.UUID(int=i)) for i in range(N)], dtype=object)]

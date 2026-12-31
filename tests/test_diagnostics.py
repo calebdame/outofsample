@@ -250,8 +250,6 @@ class TestLastRouting:
         ).fit(X, y)
         pipe.predict(mixed)
         assert pipe.last_routing_ == routing_report(pipe, mixed)
-        step = pipe.transformers_[0][1]
-        assert step.last_routing_["n_general"] == N_NEW
 
     @pytest.mark.parametrize("method", ["elkan-noto", "bagging"])
     def test_pu(self, data, mixed, method):
