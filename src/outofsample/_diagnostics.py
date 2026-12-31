@@ -16,6 +16,7 @@ from scipy import stats
 from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
+from ._binning import assign_bins, occupied_cuts, quantile_cuts
 from ._prediction import routing_stats
 from ._rows import check_ids, predict_rows, route_rows
 from ._validation import extract_ids_and_features, validate_target
@@ -90,14 +91,16 @@ def conditional_coverage(
             prediction; ``"difficulty"`` bins by predicted residual
             magnitude (requires a fitted residual predictor); a column
             name bins by that feature.
-        bins: Number of quantile bins for numeric variables. Categorical
-            variables bin by category.
+        bins: Number of quantile bins for numeric variables. A variable with
+            at most this many distinct values gets one bin per value.
+            Categorical variables bin by category.
         alpha: Override miscoverage rate. None uses the fitted alpha.
 
     Returns:
         DataFrame with columns ``bin``, ``bin_lower``, ``bin_upper``,
         ``n``, ``coverage``, ``mean_width``. For categorical variables,
-        ``bin`` holds the category and the edge columns are NaN.
+        ``bin`` holds the category and the edge columns are NaN. Missing
+        values of a numeric variable form the last bin, with NaN edges.
     """
     y_arr = validate_target(y, single_output_for=type(model).__name__)
     intervals = model.predict_interval(X, ids=ids, alpha=alpha)
@@ -123,18 +126,21 @@ def conditional_coverage(
         return pd.DataFrame(rows)
 
     values = np.asarray(values, dtype=float)
-    edges = np.unique(np.quantile(values, np.linspace(0, 1, bins + 1)))
-    idx = np.clip(np.digitize(values, edges[1:-1]), 0, len(edges) - 2)
+    missing = np.isnan(values)
+    present = values[~missing]
+    cuts = occupied_cuts(present, bins) if len(present) else np.array([])
+    edges = np.r_[present.min(initial=np.inf), cuts, present.max(initial=-np.inf)]
+    # Missing values form their own bin, after the others
+    idx = np.where(missing, len(cuts) + 1, assign_bins(values, cuts))
     rows = []
-    for b in range(len(edges) - 1):
+    for b in np.unique(idx).tolist():
         mask = idx == b
-        if not mask.any():
-            continue
+        is_missing = b == len(cuts) + 1
         rows.append(
             {
                 "bin": b,
-                "bin_lower": float(edges[b]),
-                "bin_upper": float(edges[b + 1]),
+                "bin_lower": np.nan if is_missing else float(edges[b]),
+                "bin_upper": np.nan if is_missing else float(edges[b + 1]),
                 "n": int(mask.sum()),
                 "coverage": float(covered[mask].mean()),
                 "mean_width": float(widths[mask].mean()),
@@ -306,10 +312,9 @@ def _numeric_drift(ref: np.ndarray, cur: np.ndarray, bins: int) -> dict[str, Any
     if len(ref_ok) == 0 or len(cur_ok) == 0:
         return {"psi": np.nan, "test": "ks", "statistic": np.nan, "p_value": np.nan}
     # Quantile bins of the reference; outer bins are open-ended
-    edges = np.unique(np.quantile(ref_ok, np.linspace(0, 1, bins + 1))[1:-1])
-    n_bins = len(edges) + 1
-    ref_counts = np.bincount(np.searchsorted(edges, ref_ok, side="right"), minlength=n_bins)
-    cur_counts = np.bincount(np.searchsorted(edges, cur_ok, side="right"), minlength=n_bins)
+    cuts = quantile_cuts(ref_ok, bins)
+    ref_counts = np.bincount(assign_bins(ref_ok, cuts), minlength=len(cuts) + 1)
+    cur_counts = np.bincount(assign_bins(cur_ok, cuts), minlength=len(cuts) + 1)
     # Missing values form their own bin
     ref_counts = np.append(ref_counts, len(ref) - len(ref_ok))
     cur_counts = np.append(cur_counts, len(cur) - len(cur_ok))
@@ -366,9 +371,10 @@ def drift_report(
     the training data) with the current sample (the data being scored):
 
     - **PSI** (population stability index) over the reference's quantile
-      bins for numeric features (outer bins open-ended), or over the
-      categories for categorical ones; missing values are a bin of their
-      own and empty bins are smoothed to a proportion of ``1e-4``.
+      bins for numeric features (outer bins open-ended, values that fill a
+      whole bin separate), or over the categories for categorical ones;
+      missing values are a bin of their own and empty bins are smoothed to
+      a proportion of ``1e-4``.
     - A two-sample test: Kolmogorov-Smirnov for numeric features (on the
       non-missing values), chi-square on the category counts for
       categorical features (bool, object, string and category dtypes).

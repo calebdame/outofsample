@@ -16,6 +16,7 @@ from sklearn.base import BaseEstimator, MetaEstimatorMixin, RegressorMixin
 from sklearn.model_selection import KFold
 from sklearn.utils.validation import check_is_fitted
 
+from ._binning import assign_bins, occupied_cuts
 from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
@@ -709,12 +710,11 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             known = self.mondrian_categories_[idx] == values
             return np.where(known, idx, -1)
         assert self.mondrian_bin_edges_ is not None  # numeric binning
-        inner_edges = self.mondrian_bin_edges_[1:-1]
-        return np.clip(
-            np.digitize(np.asarray(values, dtype=float), inner_edges),
-            0,
-            len(self.mondrian_bin_edges_) - 2,
-        )
+        values = np.asarray(values, dtype=float)
+        idx = assign_bins(values, self.mondrian_bin_edges_[1:-1])
+        # Missing values have a bin only if there were some in training
+        missing_bin = getattr(self, "_mondrian_missing_bin_", None)
+        return np.where(np.isnan(values), -1 if missing_bin is None else missing_bin, idx)
 
     def _fit_mondrian_bins(
         self,
@@ -736,16 +736,22 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         )
         self.mondrian_categories_: np.ndarray | None = None
         self.mondrian_bin_edges_: np.ndarray | None = None
+        self._mondrian_missing_bin_: int | None = None
         if is_categorical:
             self.mondrian_categories_ = np.unique(np.asarray(bin_var).astype(str))
             n_bins = len(self.mondrian_categories_)
         else:
-            edges = np.quantile(
-                np.asarray(bin_var, dtype=float),
-                np.linspace(0, 1, self.mondrian_bins + 1),
-            )
-            self.mondrian_bin_edges_ = np.unique(edges)
-            n_bins = len(self.mondrian_bin_edges_) - 1
+            values = np.asarray(bin_var, dtype=float)
+            missing = np.isnan(values)
+            present = values[~missing]
+            if len(present) == 0:
+                raise ValueError(f"mondrian column {self.mondrian!r} has only missing values")
+            cuts = occupied_cuts(present, self.mondrian_bins)
+            self.mondrian_bin_edges_ = np.r_[present.min(), cuts, present.max()]
+            n_bins = len(cuts) + 1
+            if missing.any():
+                self._mondrian_missing_bin_ = n_bins
+                n_bins += 1
         self._row_bins_ = self._assign_bins(bin_var)
         self.mondrian_quantiles_, self.mondrian_general_quantiles_ = self._mondrian_tables(
             scores, fold_indices, n_folds, n_bins, self.alpha

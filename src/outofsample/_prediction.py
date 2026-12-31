@@ -68,6 +68,24 @@ def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, An
     }
 
 
+def assemble(n_samples: int, parts: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    """Put per-fold outputs back into row order.
+
+    Args:
+        n_samples: Number of rows.
+        parts: ``(rows, output)`` pairs, ``rows`` being a mask or row numbers.
+
+    Returns:
+        Array whose dtype can hold every output: string labels differ in
+        length when a model does not know the longest class.
+    """
+    first = parts[0][1]
+    result = np.empty((n_samples, *first.shape[1:]), np.result_type(*(o.dtype for _, o in parts)))
+    for rows, out in parts:
+        result[rows] = out
+    return result
+
+
 def dispatch_predict(
     models: list[Any],
     general_model: Any,
@@ -108,8 +126,7 @@ def dispatch_predict(
     n_samples = len(X_features)
     unique_folds = np.unique(fold_indices)
 
-    # Result is an ndarray, or a list of ndarrays for multi-output predict_proba
-    result: Any = None
+    parts: list[tuple[np.ndarray, Any]] = []
     for fold in unique_folds:
         mask = fold_indices == fold
         model = general_model if fold == -1 else models[fold]
@@ -133,22 +150,15 @@ def dispatch_predict(
         ):
             sub_result = align_proba(sub_result, model.classes_, classes)
 
-        # Multi-output predict_proba returns a list of arrays
-        if isinstance(sub_result, list):
-            if result is None:
-                result = [
-                    np.empty((n_samples, arr.shape[1]), dtype=arr.dtype) for arr in sub_result
-                ]
-            for i, arr in enumerate(sub_result):
-                result[i][mask] = arr
-        else:
-            if result is None:
-                if sub_result.ndim == 1:
-                    result = np.empty(n_samples, dtype=sub_result.dtype)
-                else:
-                    result = np.empty((n_samples, *sub_result.shape[1:]), dtype=sub_result.dtype)
-            result[mask] = sub_result
+        parts.append((mask, sub_result))
 
-    if result is None:
+    if not parts:
         raise ValueError("No predictions generated — empty input")
-    return result
+    # Multi-output predict_proba returns a list of arrays
+    if isinstance(parts[0][1], list):
+        outputs: Any = [
+            assemble(n_samples, [(mask, out[i]) for mask, out in parts])
+            for i in range(len(parts[0][1]))
+        ]
+        return outputs
+    return assemble(n_samples, parts)

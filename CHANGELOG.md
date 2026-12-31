@@ -20,6 +20,9 @@
 - A failed `save_model` leaves the previous artifact intact. It had already overwritten `metadata.json`, so the old model could not be loaded any more. The new artifact now replaces the old one only when it is complete, and files of your own in the directory are kept
 - `save_model` accepts numpy integers and `RandomState` objects as `random_state`
 - A failed `refresh` leaves the model as it was. An error while retraining used to leave it with a fold model but without its predictions
+- Mondrian intervals give every value of a numeric column with at most `mondrian_bins` distinct values (0/1, bool, small counts) its own bin, and missing values too. The two largest values shared a bin (coverage 1.0 and 0.8 at a 0.9 target for a 0/1 column), and one missing value removed all bins. `conditional_coverage` had the same bins, which hid the problem
+- `drift_report` finds shifts of columns dominated by one value. A constant that changed from 0 to 7 had a PSI of 0
+- Predicted string labels are no longer cut to the longest label the first fold model knows (after a `refresh` with a longer new class)
 
 ### Changed
 
