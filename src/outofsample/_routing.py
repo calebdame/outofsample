@@ -118,6 +118,25 @@ def has_duplicate_ids(ids: np.ndarray) -> bool:
     return len(set(id_keys(ids))) != len(ids)
 
 
+def split_units(units: Any, splits: Iterable[tuple[np.ndarray, np.ndarray]]) -> set[Any]:
+    """IDs or groups that have rows on both sides of some fold.
+
+    Args:
+        units: 1-D array with the ID or group of every row.
+        splits: ``(train_idx, oos_idx)`` pairs.
+
+    Returns:
+        Keys (see ``id_keys``) that some fold both trains on and holds out.
+        Missing values never match each other and are ignored.
+    """
+    codes, uniques = pd.factorize(_object_array(id_keys(units)))
+    leaked: set[int] = set()
+    for train_idx, oos_idx in splits:
+        shared = np.intersect1d(codes[train_idx], codes[oos_idx])
+        leaked.update(shared[shared >= 0].tolist())
+    return {uniques[code] for code in leaked}
+
+
 def ids_as_groups(ids: np.ndarray) -> np.ndarray:
     """IDs in a form scikit-learn's group splitters can sort and compare."""
     if ids.dtype.kind != "O":

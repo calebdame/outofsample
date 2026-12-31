@@ -34,7 +34,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, routing_stats
-from ._routing import id_keys, migrate_fitted_state, route_ids
+from ._routing import id_keys, migrate_fitted_state, route_ids, split_units
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -193,7 +193,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
             splits = list(splitter.split(X_features, y_arr))
         self.cv_strategy_ = _FixedSplitter(splits)
         n_samples = len(X_features)
-        fold_of_row = self._fold_assignment(splits, n_samples, id_array)
+        fold_of_row = self._fold_assignment(splits, n_samples, id_array, groups)
         n_folds = len(splits)
         if self.nested and n_folds < 3:
             raise ValueError(
@@ -256,8 +256,18 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         self._store_oos_predictions(Z_outer, X_features, y_arr, id_array, fold_rows)
         return self
 
+    def _integrity_issue(self, message: str) -> None:
+        """Raise (strict) or warn about a broken out-of-sample guarantee."""
+        if self.strict:
+            raise ValueError(message + " Pass strict=False to only warn.")
+        warnings.warn(message, UserWarning, stacklevel=4)
+
     def _fold_assignment(
-        self, splits: list[tuple[np.ndarray, np.ndarray]], n_samples: int, id_array: np.ndarray
+        self,
+        splits: list[tuple[np.ndarray, np.ndarray]],
+        n_samples: int,
+        id_array: np.ndarray,
+        groups: np.ndarray | None,
     ) -> np.ndarray:
         """Map each row to the fold holding it out; the splits must partition the rows."""
         fold_of_row = np.full(n_samples, -1)
@@ -272,23 +282,24 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
                 "splitter. Stacking needs every row held out exactly once (a partition, "
                 "e.g. an integer cv or KFold/GroupKFold)."
             )
-        first_fold: dict[Any, int] = {}
-        n_split = len(
-            {
-                key
-                for key, fold in zip(id_keys(id_array), fold_of_row.tolist(), strict=True)
-                if first_fold.setdefault(key, fold) != fold
-            }
-        )
+        # Every fold model is trained on all rows outside its fold
+        folds = [
+            (np.flatnonzero(fold_of_row != k), np.flatnonzero(fold_of_row == k))
+            for k in range(len(splits))
+        ]
+        n_split = len(split_units(id_array, folds))
         if n_split:
-            message = (
+            self._integrity_issue(
                 f"{n_split} IDs have rows in several folds: their predictions are not "
                 "out-of-sample. Use group_col, an integer cv (duplicate IDs are then "
                 "grouped automatically), or a group-aware splitter."
             )
-            if self.strict:
-                raise ValueError(message + " Pass strict=False to only warn.")
-            warnings.warn(message, UserWarning, stacklevel=3)
+        if groups is not None:
+            from ._estimators import split_groups_message
+
+            n_split = len(split_units(groups, folds))
+            if n_split:
+                self._integrity_issue(split_groups_message(n_split))
         return fold_of_row
 
     def _inner_meta_features(

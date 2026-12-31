@@ -4,8 +4,21 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.model_selection import GroupKFold, KFold, PredefinedSplit
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
-from outofsample import OOSClassifier, OOSConformalRegressor, OOSRegressor
+from outofsample import (
+    OOSCalibratedClassifier,
+    OOSClassifier,
+    OOSConformalQuantileRegressor,
+    OOSConformalRegressor,
+    OOSPipeline,
+    OOSPUClassifier,
+    OOSRegressor,
+    OOSStackingClassifier,
+    OOSTransformer,
+)
 
 
 @pytest.fixture
@@ -214,3 +227,70 @@ class TestGroupRandomState:
 
         assert fit(0) == fit(0), "same seed must give identical group splits"
         assert fit(0) != fit(1), "different seeds must give different group splits"
+
+
+class TestCustomSplitterIgnoringGroups:
+    @staticmethod
+    def _data():
+        """Four near copies per group on a noise target."""
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame(np.repeat(rng.randn(60, 4), 4, axis=0), columns=list("abcd"))
+        X += 1e-3 * rng.randn(*X.shape)
+        X["id"] = np.arange(240)
+        X["grp"] = np.repeat([f"g{i}" for i in range(60)], 4)
+        return X, np.repeat(rng.randint(0, 2, 60), 4)
+
+    @staticmethod
+    def _wrappers():
+        tree = DecisionTreeClassifier(random_state=0)
+        tree_reg = DecisionTreeRegressor(random_state=0)
+        return {
+            "classifier": lambda **k: OOSClassifier(tree, **k),
+            "transformer": lambda **k: OOSTransformer(StandardScaler(), **k),
+            "calibrated": lambda **k: OOSCalibratedClassifier(tree, **k),
+            "conformal": lambda **k: OOSConformalRegressor(tree_reg, **k),
+            "cqr": lambda **k: OOSConformalQuantileRegressor(
+                lower_estimator=tree_reg, upper_estimator=tree_reg, **k
+            ),
+            "stacking": lambda **k: OOSStackingClassifier([("t", tree)], **k),
+            "pu": lambda **k: OOSPUClassifier(tree, **k),
+            "pipeline": lambda **k: OOSPipeline([("s", StandardScaler()), ("t", tree)], **k),
+        }
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "classifier",
+            "transformer",
+            "calibrated",
+            "conformal",
+            "cqr",
+            "stacking",
+            "pu",
+            "pipeline",
+        ],
+    )
+    def test_raises_or_warns(self, name):
+        X, y = self._data()
+        make = self._wrappers()[name]
+        cv = KFold(5, shuffle=True, random_state=0)
+        with pytest.raises(ValueError, match="splitter ignores the groups"):
+            make(cv=cv, group_col="grp").fit(X, y)
+        with pytest.warns(UserWarning, match="splitter ignores the groups"):
+            make(cv=cv, group_col="grp", strict=False).fit(X, y)
+
+    def test_group_aware_splitter_is_accepted(self):
+        X, y = self._data()
+        for name, make in self._wrappers().items():
+            model = make(cv=GroupKFold(5), group_col="grp").fit(X, y)
+            if name == "classifier":
+                assert model.score(X, y) < 0.7
+
+    def test_number_of_split_groups(self):
+        X, y = self._data()
+        # Rows 0-119 and 120-239: only the group in the middle is split
+        test_fold = np.r_[np.zeros(122, dtype=int), np.ones(118, dtype=int)]
+        with pytest.raises(ValueError, match=r"^1 groups of group_col"):
+            OOSClassifier(
+                DecisionTreeClassifier(), cv=PredefinedSplit(test_fold), group_col="grp"
+            ).fit(X, y)

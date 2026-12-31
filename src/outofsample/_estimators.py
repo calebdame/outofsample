@@ -27,7 +27,13 @@ from sklearn.utils.validation import check_is_fitted
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, dispatch_predict
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
-from ._routing import has_duplicate_ids, id_keys, ids_as_groups, migrate_fitted_state
+from ._routing import (
+    has_duplicate_ids,
+    id_keys,
+    ids_as_groups,
+    migrate_fitted_state,
+    split_units,
+)
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -45,6 +51,16 @@ def _group_kfold(n_splits: int, random_state: int | None) -> GroupKFold:
     if "shuffle" in inspect.signature(GroupKFold.__init__).parameters:
         return GroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     return GroupKFold(n_splits=n_splits)
+
+
+def split_groups_message(n_split: int) -> str:
+    """Explain that the CV splitter ignores ``group_col``."""
+    return (
+        f"{n_split} groups of group_col have rows in both the training and the held-out "
+        "part of a fold: the CV splitter ignores the groups, so rows are scored by models "
+        "that saw their group. Use an integer cv (groups are then kept together) or a "
+        "group-aware splitter such as GroupKFold."
+    )
 
 
 class _OOSBase(BaseEstimator):
@@ -96,7 +112,7 @@ class _OOSBase(BaseEstimator):
             strict: If True (default), conditions that would silently produce
                 in-sample predictions or drop requested metrics raise a
                 ``ValueError``: a CV splitter that never holds some rows out
-                or splits duplicate IDs across folds, prediction IDs whose
+                or splits duplicate IDs or groups across folds, prediction IDs whose
                 type differs from the training IDs, unknown metric names,
                 and supervised transformer steps in ``OOSPipeline``. If
                 False, these conditions only emit a ``UserWarning``.
@@ -341,7 +357,7 @@ class _OOSBase(BaseEstimator):
             if prob_preds is not None:
                 all_prob.append(prob_preds)
 
-        oos_complete = self._check_oos_integrity(n_samples)
+        oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
             self,
             row_fingerprints(X_features, id_array, groups, y_arr, fit_params),
@@ -390,13 +406,18 @@ class _OOSBase(BaseEstimator):
 
         return self
 
-    def _check_oos_integrity(self, n_samples: int) -> bool:
+    def _check_oos_integrity(
+        self,
+        n_samples: int,
+        groups: np.ndarray | None,
+        train_indices: list[np.ndarray],
+    ) -> bool:
         """Warn when the fold structure cannot guarantee out-of-sample routing.
 
         The built-in integer-``cv`` splitters always hold every row out
-        exactly once and keep duplicate IDs together, so the check only runs
-        when a custom splitter is used or some IDs are duplicated or never
-        held out. Two failure modes are detected:
+        exactly once and keep duplicate IDs and groups together, so the check
+        only runs when a custom splitter is used or some IDs are duplicated
+        or never held out. Three failure modes are detected:
 
         - Rows never held out (e.g. ``TimeSeriesSplit``): their IDs are
           unknown to ``id_to_fold_``, so ``predict`` routes them to the
@@ -404,9 +425,13 @@ class _OOSBase(BaseEstimator):
         - IDs routed to a fold model that trained on a row with the same ID
           (duplicate IDs split across folds by a splitter that ignores
           them): their predictions are in-sample.
+        - Groups (``group_col``) with rows on both sides of a fold: the fold
+          model has seen rows of the group it scores.
 
         Args:
             n_samples: Number of training rows.
+            groups: Group of every row, or None without ``group_col``.
+            train_indices: Training row numbers of every fold.
 
         Returns:
             True if no issue was found (always the case under ``strict=True``,
@@ -441,6 +466,12 @@ class _OOSBase(BaseEstimator):
                 "integer cv (duplicate IDs are then grouped automatically), or a "
                 "group-aware splitter."
             )
+
+        if groups is not None:
+            n_split = len(split_units(groups, zip(train_indices, self.oos_index_, strict=True)))
+            if n_split:
+                clean = False
+                self._integrity_issue(split_groups_message(n_split))
         return clean
 
     def _refresh_outputs(

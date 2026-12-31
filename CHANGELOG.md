@@ -10,6 +10,7 @@
 - The default estimator of `classifier_two_sample_test` works on scikit-learn 1.2 and 1.3, the oldest supported versions
 - `OOSCalibratedClassifier` encodes binary labels before fitting the calibrators. With labels other than 0/1 the isotonic, temperature and Venn-ABERS methods returned wrong values (for labels 1/2 even "probabilities" above 1) or crashed (string labels), and `calibration_method="auto"` always fell back to Platt scaling for string labels
 - Targets of shape `(n, 1)`, e.g. `df[["y"]]`, are flattened with a `DataConversionWarning` in every wrapper. The conformal regressors broadcast them against 1-D predictions and returned intervals several times too wide (or of the wrong shape), and classifiers silently dropped stratification. Calibrated, conformal and stacking wrappers refuse targets with several columns with a clear error
+- A custom splitter that ignores `group_col` raises under `strict=True` (warns with `strict=False`) in every wrapper. Rows were silently scored by fold models that had seen their group
 
 ### Changed
 
