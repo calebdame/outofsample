@@ -21,6 +21,16 @@ predictions = model.predict(X)       # every row scored by a model that never sa
 probabilities = model.predict_proba(X)
 ```
 
+`X` has a column `id` here that says which rows belong to the same person, order or device. Without such a column use `id_col=None`; training rows are then recognized by their content. This runs as it is:
+
+```python
+from sklearn.datasets import load_breast_cancer
+
+X, y = load_breast_cancer(return_X_y=True)
+model = OOSClassifier(RandomForestClassifier(), id_col=None, cv=5).fit(X, y)
+model.score(X, y)                    # about 0.96, not 1.0
+```
+
 ## How It Works
 
 Trains K fold models. Each row is predicted by the fold model that held it out. A general model trained on all data handles unseen IDs. With `group_col`, a new row of a known group is also scored by the fold model that held the group out, because every other model has seen the group.
@@ -489,7 +499,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `estimator` | estimator | required | Any sklearn-compatible estimator |
-| `id_col` | str, int, None | `"id"` | Row identifier column. `None`: the index of a DataFrame if it is unique, else row positions |
+| `id_col` | str, int, None | `"id"` | Row identifier column. `None`: recognize training rows by their content |
 | `cv` | int, splitter or list | `5` | Number of folds, a scikit-learn splitter, a list of `(train_idx, test_idx)` pairs, or `TimeFolds` |
 | `random_state` | int or None | `None` | Seed for splitting |
 | `stratified` | bool | `True` | Stratified folds for classifiers |
@@ -504,7 +514,11 @@ Nothing is stored on the model; pass the reference data explicitly.
 
 **ID matching.** Numeric IDs match by value (`1`, `1.0`, `np.int64(1)`). Dates and datetimes match by value in any unit or type (`datetime64[ns]`, `datetime64[D]`, `date`, `Timestamp`; a date is midnight), and time-zone-aware datetimes match by instant. Strings, bytes, UUIDs, tuples and other hashable objects match by equality.
 
-**Without an ID column.** With `id_col=None` and no `ids=`, a DataFrame with a unique index uses its index labels as IDs, so reordered rows and subsets are matched correctly. Arrays, and frames with repeated index labels, use row positions. Those only work for the training data itself in its original order: `predict` raises under `strict=True` when the number of rows differs from `fit`, but it cannot notice an array of the same length in another order. Reset indexes also restart at 0, so rows of a new frame then count as training rows. Prefer an ID column, or pass `ids=`.
+**Without an ID column.** With `id_col=None` a training row is recognized by its content: the features, and the group and time column if used. It is found in any order or subset, as a DataFrame or an array, and after a round trip through CSV or `float32` (numbers are compared to about 7 digits). Everything else is a new row. The index of a DataFrame is ignored. Three consequences:
+
+- Rows with identical features cannot be told apart, so they share a fold; `fit` warns about them.
+- If a feature of a training row changes, for example because the age was updated, the row counts as new and is scored by the general model, which was trained on the old version of it.
+- If you have stable labels, use them: an `id_col`, or `ids=df.index`.
 
 Conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals — no finite margin carries the coverage guarantee there; `fit` warns when it happens.
 

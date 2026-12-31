@@ -74,7 +74,10 @@ def extract_ids_and_features(
         col_name = X_df.columns[id_col]
     else:
         if id_col not in X_df.columns:
-            raise ValueError(f"id_col '{id_col}' not found in X")
+            raise ValueError(
+                f"id_col '{id_col}' not found in X. Name the ID column with id_col=..., pass "
+                "ids=..., or use id_col=None to recognize training rows by their content."
+            )
         col_name = id_col
 
     id_array = X_df[col_name].to_numpy()

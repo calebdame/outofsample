@@ -32,7 +32,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._parallel import run_tasks
 from ._routing import id_keys
-from ._rows import predict_rows, update_id_source
+from ._rows import predict_rows
 from ._validation import (
     slice_fit_params,
     training_id_kind,
@@ -302,7 +302,7 @@ def _refresh(
             "under strict=False, cannot be refreshed). Call fit instead."
         )
 
-    rows = predict_rows(est, X, ids, new_rows=True)
+    rows = predict_rows(est, X, ids)
     X_features, id_array, groups = rows
     if est.group_col is not None and groups is None:
         raise ValueError(f"group_col '{est.group_col}' not found in X.")
@@ -428,7 +428,6 @@ def _refresh(
     est.oos_index_ = fold_rows
     est.oos_ids_ = [id_array[rows] for rows in fold_rows]
     est.train_ids_ = train_ids
-    update_id_source(est, rows)
 
     est._refresh_outputs(X_features, y_arr, fold_rows)
 

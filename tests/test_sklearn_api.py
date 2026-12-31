@@ -266,16 +266,11 @@ class TestInputErrors:
             OOSClassifier(LogisticRegression()).fit(data[0], None)
 
 
-POSITIONS = "id_col=None identifies array rows by position"
+COPIES = "identical rows share a fold, so a repeated row is not a row with weight 2"
 EXPECTED_FAILURES = {
-    # Rows of an array are matched to the training rows by position, so
-    # predictions depend on the order and the number of rows by design
-    "check_methods_sample_order_invariance": POSITIONS,
-    "check_methods_subset_invariance": POSITIONS,
-    "check_fit_idempotent": POSITIONS,
-    "check_decision_proba_consistency": POSITIONS,
-    "check_sample_weight_equivalence_on_dense_data": POSITIONS,
-    "check_sample_weights_invariance": POSITIONS,
+    "check_sample_weight_equivalence_on_dense_data": COPIES,
+    "check_sample_weights_invariance": COPIES,
+    "check_sample_weights_shape": "its data has four different rows, too few for three folds",
     "check_dict_unchanged": "last_routing_ describes the latest prediction call",
     "check_dtype_object": "labels are checked by the wrapped estimator",
 }
