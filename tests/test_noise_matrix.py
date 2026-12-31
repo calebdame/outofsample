@@ -93,6 +93,14 @@ WRAPPERS = {
         lambda **k: OOSPUClassifier(_tree(), calibration_method=None, **k),
         _positive_score,
     ),
+    "pu_weighted": (
+        lambda **k: OOSPUClassifier(_tree(), method="weighted", calibration_method=None, **k),
+        _positive_score,
+    ),
+    "pu_bagging": (
+        lambda **k: OOSPUClassifier(_tree(), method="bagging", **k),
+        _positive_score,
+    ),
     "stacking_classifier": (
         lambda **k: OOSStackingClassifier([("t", _tree())], LogisticRegression(), **k),
         _positive_score,

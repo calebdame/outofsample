@@ -39,7 +39,7 @@ from sklearn.utils.validation import check_is_fitted
 from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
 from ._prediction import routing_stats
-from ._routing import id_keys, migrate_fitted_state, route_ids
+from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -50,6 +50,7 @@ from ._validation import (
 
 _C_ESTIMATORS = ("e1", "e3", "quantile")
 _METHODS = ("elkan-noto", "weighted", "bagging")
+_MAX_UNLABELED_BAG_FRAC = 0.8
 
 
 def _estimate_c(pos_scores: np.ndarray, method: str, quantile: float) -> float:
@@ -73,6 +74,12 @@ def _estimate_c(pos_scores: np.ndarray, method: str, quantile: float) -> float:
     else:  # quantile
         c = float(np.quantile(pos_scores, quantile))
     return float(np.clip(c, 1e-6, 1.0))
+
+
+def _drawn_rows(rows: np.ndarray, draw_position: np.ndarray) -> np.ndarray:
+    """The rows whose unit was drawn, in drawing order."""
+    rows = rows[draw_position[rows] >= 0]
+    return rows[np.argsort(draw_position[rows], kind="stable")]
 
 
 def _pu_metric(
@@ -114,8 +121,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         cv: Folds for the inner OOS classifier (Elkan-Noto method).
         random_state: Seed for folds, bags, masking, and bootstraps.
         verbose: Verbosity for the inner OOS classifier.
-        group_col: Group column for fold splitting (Elkan-Noto only;
-            ignored with a warning for bagging).
+        group_col: Group column. All rows of a group share a fold, or for
+            ``method="bagging"`` are in or out of a bag together.
         c_estimator: Propensity estimator: ``"e1"`` (mean), ``"e3"`` (max),
             ``"quantile"``, or ``"auto"`` (pick by masked-holdout validation;
             requires ``mask_frac > 0``).
@@ -128,7 +135,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             calibrated scores, so the default is ``"platt"``.
         n_bags: Number of bags for ``method="bagging"``.
         bag_size: Unlabeled rows sampled per bag. Default: number of
-            labeled positives.
+            labeled positives. At most 80% of the unlabeled rows are used, so
+            that these also receive out-of-bag scores. IDs with several rows (and
+            groups) are sampled as a whole, so the size is approximate then.
         pos_bag_frac: Fraction of labeled positives sampled per bag.
             Below 1.0 so that positives also receive out-of-bag scores.
         mask_frac: Fraction of labeled positives hidden (relabeled as
@@ -552,12 +561,16 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         _X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
         return id_array
 
-    def _prepare_features(self, X: Any, ids: Any | None) -> tuple[pd.DataFrame, np.ndarray]:
-        """Extract features and IDs, dropping the group column if present."""
+    def _prepare_features(
+        self, X: Any, ids: Any | None
+    ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray | None]:
+        """Extract features, IDs and, if the column is present, groups."""
         X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        groups = None
         if self.group_col is not None and self.group_col in X_features.columns:
+            groups = X_features[self.group_col].to_numpy()
             X_features = X_features.drop(columns=[self.group_col])
-        return X_features, id_array
+        return X_features, id_array, groups
 
     def _resolve_c(
         self,
@@ -726,17 +739,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         estimates c. Stage 2 retrains on labeled positives (weight 1) plus
         each unlabeled row duplicated as a positive with weight
         ``w(x) = clip(((1-c)/c) * g/(1-g), 0, 1)`` and a negative with weight
-        ``1-w(x)``. The duplicated copies share the original row's ID, so the
-        duplicate-ID group split keeps them in one fold (leak-free). The
-        stage-2 model predicts P(y=1|x) directly — no /c correction.
+        ``1-w(x)``. The duplicated copies share the original row's ID and
+        group, so the duplicate-ID or group split keeps them in one fold
+        (leak-free). The stage-2 model predicts P(y=1|x) directly — no /c correction.
         """
-        if self.group_col is not None:
-            warnings.warn(
-                "group_col applies to stage 1 only for method='weighted'; "
-                "stage 2 groups rows by their duplicated IDs instead",
-                UserWarning,
-                stacklevel=2,
-            )
         stage1 = self._fit_elkan_noto(X, labels, ids)
         self.propensity_estimator_ = self.pu_estimator_
         g = stage1["scores"]
@@ -747,7 +753,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             c_est = self.c_estimator if self.c_estimator != "auto" else "e1"
             c_w = _estimate_c(g[labels == 1], c_est, self.c_quantile)
 
-        X_features, id_array = self._prepare_features(X, ids)
+        # The group column stays in: stage 2 keeps groups together too
+        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
         pos = labels == 1
         unl = ~pos
         g_u = g[unl]
@@ -772,6 +779,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             cv=self.cv,
             random_state=self.random_state,
             verbose=self.verbose,
+            group_col=self.group_col,
             strict=self.strict,
         )
         with warnings.catch_warnings():
@@ -822,49 +830,101 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         ids: Any | None,
         rng: np.random.RandomState,
     ) -> dict[str, Any]:
-        if self.group_col is not None:
-            warnings.warn(
-                "group_col is ignored for method='bagging' (bags sample rows, not groups)",
-                UserWarning,
-                stacklevel=2,
-            )
-        X_features, id_array = self._prepare_features(X, ids)
+        X_features, id_array, groups = self._prepare_features(X, ids)
+        if self.group_col is not None and groups is None:
+            raise ValueError(f"group_col '{self.group_col}' not found in X.")
         self._id_kind_ = training_id_kind(id_array, strict=self.strict)
-        n = len(X_features)
-        pos_rows = np.flatnonzero(labels == 1)
-        unl_rows = np.flatnonzero(labels == 0)
 
-        bag_size = self.bag_size if self.bag_size is not None else len(pos_rows)
-        bag_size = min(bag_size, len(unl_rows))
-        n_pos_in = max(1, round(self.pos_bag_frac * len(pos_rows)))
-
+        # Bags sample units (IDs, or groups with group_col), never single rows
+        # of a unit, and a bag has seen a unit as soon as it trains on one row
+        units = unit_codes(id_array, groups)
+        bags = self._draw_bags(units, labels, rng)
         models = []
-        in_bag = np.zeros((self.n_bags, n), dtype=bool)
-        for b in range(self.n_bags):
-            p_in = rng.choice(pos_rows, size=n_pos_in, replace=False)
-            u_in = rng.choice(unl_rows, size=bag_size, replace=False)
-            rows = np.concatenate([p_in, u_in])
-            y_bag = np.concatenate([np.ones(len(p_in), dtype=int), np.zeros(len(u_in), dtype=int)])
+        for pos_draw, unl_draw in bags:
+            pos_rows = _drawn_rows(np.flatnonzero(labels == 1), pos_draw[units])
+            unl_rows = _drawn_rows(np.flatnonzero(labels == 0), unl_draw[units])
+            rows = np.concatenate([pos_rows, unl_rows])
+            y_bag = np.repeat([1, 0], [len(pos_rows), len(unl_rows)])
             model = clone(self.estimator)
             model.fit(X_features.iloc[rows], y_bag)
             models.append(model)
-            in_bag[b, rows] = True
 
         self.pu_estimator_ = models
         self._bag_models_ = models
-        # Out-of-bag membership per row; rows never OOB fall back to all bags
-        oob = ~in_bag.T  # (n, n_bags)
-        never_oob = ~oob.any(axis=1)
-        if never_oob.any():
-            oob[never_oob] = True
-        self._bag_oob_ = oob
-        self._bag_id_to_row_ = {key: i for i, key in enumerate(id_keys(id_array))}
+        # Out-of-bag membership, one row per distinct ID
+        id_rows: dict[Any, int] = {}
+        for row, key in enumerate(id_keys(id_array)):
+            id_rows.setdefault(key, row)
+        unit_oob = np.column_stack([(pos < 0) & (unl < 0) for pos, unl in bags])
+        self._bag_oob_ = unit_oob[units[list(id_rows.values())]]
+        self._bag_id_to_row_ = {key: i for i, key in enumerate(id_rows)}
         self.n_features_in_ = X_features.shape[1]
         feature_names = string_feature_names(X_features)
         if feature_names is not None:
             self.feature_names_in_ = feature_names
 
         return self._bag_scores(X_features, id_array)
+
+    def _draw_bags(
+        self, units: np.ndarray, labels: np.ndarray, rng: np.random.RandomState
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Draw the units of every bag so that each unit is out-of-bag at least once.
+
+        Args:
+            units: Unit number of every row.
+            labels: PU labels.
+            rng: Random state.
+
+        Returns:
+            Per bag, two arrays over the units: the position in which the
+            unit's labeled positives and its unlabeled rows were drawn, or -1
+            when they are not in the bag.
+        """
+        n_units = int(units.max()) + 1
+        pos_pool = pd.unique(units[labels == 1])
+        unl_pool = pd.unique(units[labels == 0])
+        n_unl_rows = int(np.count_nonzero(labels == 0))
+        bag_size = self.bag_size
+        if bag_size is None:
+            bag_size = int(np.count_nonzero(labels == 1))
+        # Leave enough unlabeled rows out of every bag to score them. A row
+        # scored by a single bag would not be comparable to an average of many
+        bag_size = min(bag_size, max(1, int(_MAX_UNLABELED_BAG_FRAC * n_unl_rows)))
+        n_pos_in = max(1, round(self.pos_bag_frac * len(pos_pool)))
+        n_unl_in = max(1, round(bag_size * len(unl_pool) / n_unl_rows))
+
+        bags = []
+        for _ in range(self.n_bags):
+            pos_draw = np.full(n_units, -1)
+            unl_draw = np.full(n_units, -1)
+            pos_draw[rng.choice(pos_pool, size=n_pos_in, replace=False)] = np.arange(n_pos_in)
+            unl_draw[rng.choice(unl_pool, size=n_unl_in, replace=False)] = np.arange(n_unl_in)
+            bags.append((pos_draw, unl_draw))
+
+        # A unit that is in every bag could only be scored in-sample. Leave it
+        # out of one bag, spreading such units over the bags
+        never_oob = np.flatnonzero(np.all([(p >= 0) | (u >= 0) for p, u in bags], axis=0))
+        n_stuck = 0
+        for i, unit in enumerate(never_oob.tolist()):
+            for offset in range(self.n_bags):
+                bag = bags[(i + offset) % self.n_bags]
+                others = [np.count_nonzero(np.delete(draw, unit) >= 0) for draw in bag]
+                if all(others):  # the bag keeps at least one unit of each class
+                    for draw in bag:
+                        draw[unit] = -1
+                    break
+            else:
+                n_stuck += 1
+        if n_stuck:
+            message = (
+                f"{n_stuck} IDs or groups are in every bag because a class has too few of "
+                "them to leave one out, so their scores are in-sample. Use more labeled "
+                "data or method='elkan-noto'."
+            )
+            if self.strict:
+                raise ValueError(message + " Pass strict=False to only warn.")
+            warnings.warn(message, UserWarning, stacklevel=4)
+        return bags
 
     def _bag_scores(self, X_features: pd.DataFrame, id_array: np.ndarray) -> dict[str, Any]:
         """Aggregate per-bag scores using each row's out-of-bag models.
@@ -881,6 +941,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         rows = route_ids(self._bag_id_to_row_, id_array)
         seen = rows >= 0
         use[seen] = self._bag_oob_[rows[seen]]
+        use[~use.any(axis=1)] = True  # in every bag (strict=False only)
 
         masked = np.where(use, all_scores, np.nan)
         scores = np.nanmean(masked, axis=1)
@@ -894,10 +955,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             scores = self.pu_estimator_.predict_proba(X, ids=ids)[:, 1]
             return {"scores": scores, "ci": None}
         if self.method == "weighted":
-            X_features, id_array = self._prepare_features(X, ids)
+            X_features, id_array, _groups = self._prepare_features(X, ids)
             corrected = self.pu_estimator_.predict_proba(X_features, ids=id_array)[:, 1]
             return {"scores": corrected, "ci": None, "corrected": corrected}
-        X_features, id_array = self._prepare_features(X, ids)
+        X_features, id_array, _groups = self._prepare_features(X, ids)
         check_id_kind(self._id_kind_, id_array, strict=self.strict)
         rows = route_ids(self._bag_id_to_row_, id_array)
         self._bag_last_routing_ = routing_stats(np.where(rows >= 0, 0, -1), None)

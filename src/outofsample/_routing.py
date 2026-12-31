@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
+from scipy.sparse import csgraph
 
 _TEMPORAL_TYPES = (datetime.date, datetime.timedelta, np.datetime64, np.timedelta64)
 
@@ -116,6 +118,43 @@ def has_duplicate_ids(ids: np.ndarray) -> bool:
     if ids.dtype.kind in "biufUS":
         return len(np.unique(ids)) != len(ids)
     return len(set(id_keys(ids))) != len(ids)
+
+
+def unit_codes(ids: Any, groups: Any | None = None) -> np.ndarray:
+    """Number the units that must stay together: rows linked by an ID or a group.
+
+    Rows belong to the same unit when they share an ID or a group, directly
+    or through other rows. Missing groups link nothing.
+
+    Args:
+        ids: 1-D array of IDs.
+        groups: 1-D array of groups, or None.
+
+    Returns:
+        Integer unit of every row, numbered by first appearance.
+    """
+    id_codes, _ = pd.factorize(_object_array(id_keys(ids)))
+    if groups is None:
+        return _renumber(id_codes)
+    group_codes, _ = pd.factorize(_object_array(id_keys(groups)))
+    n = len(id_codes)
+    n_ids = int(id_codes.max(initial=-1)) + 1
+    linked = np.flatnonzero((group_codes >= 0) & (id_codes >= 0))
+    # Bipartite graph: ID nodes first, then group nodes
+    edges = sparse.coo_matrix(
+        (np.ones(len(linked)), (id_codes[linked], n_ids + group_codes[linked])),
+        shape=(n_ids + n, n_ids + n),
+    )
+    component = csgraph.connected_components(edges, directed=False)[1]
+    units = np.where(id_codes >= 0, component[id_codes], component[n_ids + group_codes])
+    return _renumber(units)
+
+
+def _renumber(codes: np.ndarray) -> np.ndarray:
+    """Codes by first appearance; every negative code becomes a unit of its own."""
+    missing = codes < 0
+    codes = np.where(missing, codes.max(initial=0) + 1 + np.arange(len(codes)), codes)
+    return pd.factorize(codes)[0]
 
 
 def split_units(units: Any, splits: Iterable[tuple[np.ndarray, np.ndarray]]) -> set[Any]:

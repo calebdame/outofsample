@@ -11,6 +11,10 @@
 - `OOSCalibratedClassifier` encodes binary labels before fitting the calibrators. With labels other than 0/1 the isotonic, temperature and Venn-ABERS methods returned wrong values (for labels 1/2 even "probabilities" above 1) or crashed (string labels), and `calibration_method="auto"` always fell back to Platt scaling for string labels
 - Targets of shape `(n, 1)`, e.g. `df[["y"]]`, are flattened with a `DataConversionWarning` in every wrapper. The conformal regressors broadcast them against 1-D predictions and returned intervals several times too wide (or of the wrong shape), and classifiers silently dropped stratification. Calibrated, conformal and stacking wrappers refuse targets with several columns with a clear error
 - A custom splitter that ignores `group_col` raises under `strict=True` (warns with `strict=False`) in every wrapper. Rows were silently scored by fold models that had seen their group
+- `OOSPUClassifier(method="bagging")` samples whole IDs, and whole groups with `group_col` (previously ignored with a warning). Rows that repeat an ID were scored by bags trained on the same ID; on noise with repeated IDs the AUC was 1.0
+- `OOSPUClassifier(method="bagging")` scores no row in-sample any more. Rows that landed in every bag, for example all unlabeled rows when there are fewer of them than labeled positives, were scored by models trained on them. Each ID is now left out of at least one bag, and a bag takes at most 80% of the unlabeled rows
+- `OOSPUClassifier(method="weighted")` keeps groups together in its second stage as well
+- Bagging `OOSPUClassifier` models trained on repeated IDs use the right out-of-bag models after `save_model`/`load_model`
 
 ### Changed
 
