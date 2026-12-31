@@ -188,7 +188,7 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 | `symmetric` | `False` for independent upper/lower scaling |
 | `conformal_cv` | `"cross"`, `"hybrid"`, or int for sub-fold quantiles |
 | `mondrian` | Bin-conditional coverage: `"difficulty"` or a feature column — coverage holds within each bin |
-| `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+; jackknife+ via `cv="loo"`) |
+| `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+ for new rows; jackknife+ via `cv="loo"`). Training rows always get intervals from the model that held them out |
 
 ## Conformalized Quantile Regression
 

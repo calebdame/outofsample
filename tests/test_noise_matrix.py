@@ -83,6 +83,10 @@ WRAPPERS = {
         _positive_score,
     ),
     "conformal_regressor": (lambda **k: OOSConformalRegressor(_tree_reg(), **k), _interval_centre),
+    "cv_plus": (
+        lambda **k: OOSConformalRegressor(_tree_reg(), interval_method="cv_plus", **k),
+        _interval_centre,
+    ),
     "cqr": (
         lambda **k: OOSConformalQuantileRegressor(
             lower_estimator=_tree_reg(), upper_estimator=_tree_reg(), **k

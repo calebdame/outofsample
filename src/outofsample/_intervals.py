@@ -164,7 +164,6 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
     c_lo = np.zeros(shifts.shape, dtype=np.int64)
     c_hi = np.broadcast_to(np.array([len(r) for r in lists]), shifts.shape).copy()
     width = 16
-    tied = np.zeros(len(shifts), dtype=bool)  # more than ``width`` equal sums at the cut
     for _ in range(80):
         busy = (c_hi[active] - c_lo[active]).sum(axis=1) > width
         active = active[busy]
@@ -172,7 +171,6 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
             break
         mid = 0.5 * (lo_c[active] + hi_c[active])
         stuck = (mid <= lo_c[active]) | (mid >= hi_c[active])
-        tied[active[stuck]] = True
         active, mid = active[~stuck], mid[~stuck]
         if not len(active):
             break
@@ -181,6 +179,12 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
         up, dn = active[above], active[~above]
         hi_c[up], c_hi[up] = mid[above], c[above]
         lo_c[dn], c_lo[dn] = mid[~above], c[~above]
+    # Many equal sums at the cut (e.g. residuals of 0): the interval never gets
+    # small enough to hold few of them. They are all equal to its first one
+    tied = (c_hi - c_lo).sum(axis=1) > width
+    first = np.column_stack(
+        [shifts[:, j] + np.append(r, np.inf)[c_lo[:, j]] for j, r in enumerate(lists)]
+    ).min(axis=1)
     # Exact selection in a window around the cut of every list
     pad = 2
     span = width + 2 * pad
@@ -192,7 +196,7 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
         cand[:, j * span : (j + 1) * span] = shifts[:, j, None] + vals
     cand.sort(axis=1)
     at = np.where(tied, 0, k - start.sum(axis=1))
-    return np.where(tied, hi_c, cand[np.arange(len(shifts)), at])
+    return np.where(tied, first, cand[np.arange(len(shifts)), at])
 
 
 class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
@@ -299,11 +303,11 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 prediction ± a conformal residual quantile. ``"cv_plus"`` —
                 the CV+ construction of Barber et al. (2019): interval
                 endpoints are order statistics of ``{yhat_k(i)(x) ± R_i}``
-                over all training residuals, using every fold model. CV+
-                carries a finite-sample >= 1-2*alpha guarantee (typically
-                ~1-alpha in practice), ignores ID routing at predict time
-                (every row is treated as new), and is unaffected by
-                ``normalize``. True jackknife+ is CV+ with ``cv="loo"``
+                over all training residuals, using every fold model. For
+                new rows CV+ covers with probability >= 1-2*alpha for any
+                model and sample size (typically ~1-alpha). Training rows
+                get cross-conformal intervals from the model that held them
+                out. ``normalize`` has no effect. True jackknife+ is CV+ with ``cv="loo"``
                 (guarded above n=2000 — pass ``cv=n`` to override).
             mondrian: Bin-conditional (Mondrian) conformal. ``None``
                 (default) disables. ``"difficulty"`` bins samples by
@@ -972,16 +976,21 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         X_inner = self._strip_mondrian_col(X)
         parts: dict[str, Any] = {"point": self.oos_regressor_.predict(X_inner, ids=ids)}
         rows = predict_rows(self.oos_regressor_, X_inner, ids, check=False)
-        if self.interval_method == "cv_plus":
-            parts["fold_preds"] = np.column_stack(
-                [m.predict(rows.features) for m in self.oos_regressor_.models_]
-            )
-            return parts
         parts["rows"] = rows
+        parts["bins"] = None
+        if self.interval_method == "cv_plus":
+            # Only rows that no fold model was trained on
+            parts["folds"] = route_rows(self.oos_regressor_, rows)
+            new = np.flatnonzero(parts["folds"] == -1)
+            if len(new):
+                X_new = rows.features.iloc[new]
+                parts["fold_preds"] = np.column_stack(
+                    [m.predict(X_new) for m in self.oos_regressor_.models_]
+                )
+            return parts
         difficulty = None  # shared by the scale and the difficulty bins
         if (self.normalize and not self._asymmetric_) or self.mondrian == "difficulty":
             difficulty = np.asarray(self.residual_predictor_.predict(X_inner, ids=ids))
-        parts["bins"] = None
         if self.mondrian is not None:
             by_difficulty = self.mondrian == "difficulty"
             values = difficulty if by_difficulty else self._mondrian_variable(X, ids)
@@ -1004,9 +1013,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
     def _interval_from_parts(self, parts: dict[str, Any], alpha: float | None) -> np.ndarray:
         """Intervals at ``alpha`` (None: the fitted one) from ``_interval_parts``."""
         if self.interval_method == "cv_plus":
-            return self._cv_plus_interval(
-                parts["fold_preds"], self.alpha if alpha is None else alpha
-            )
+            return self._cv_plus_or_cross(parts, self.alpha if alpha is None else alpha)
         if alpha is None or alpha == self.alpha:
             margins = self._get_margins(parts["rows"], row_bins=parts["bins"])
         else:
@@ -1015,6 +1022,25 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         lower_scale, upper_scale = parts.get("scale", (1.0, 1.0))
         point = parts["point"]
         return np.column_stack([point - margins * lower_scale, point + margins * upper_scale])
+
+    def _cv_plus_or_cross(self, parts: dict[str, Any], alpha: float) -> np.ndarray:
+        """CV+ for new rows, cross-conformal intervals for training rows.
+
+        CV+ needs all fold models, and all but one of them were trained on a
+        given training row. That row gets the prediction of the one that was
+        not, plus or minus a quantile of the other folds' residuals.
+        """
+        per_fold, _general = cross_conformal_quantiles(
+            self.raw_abs_residuals_,
+            self._score_fold_indices_,
+            len(self.oos_regressor_.models_),
+            alpha,
+        )
+        margins = with_general(per_fold, np.nan)[parts["folds"]]
+        intervals = np.column_stack([parts["point"] - margins, parts["point"] + margins])
+        if "fold_preds" in parts:
+            intervals[parts["folds"] == -1] = self._cv_plus_interval(parts["fold_preds"], alpha)
+        return intervals
 
     def _get_margins(self, rows: Rows, row_bins: np.ndarray | None = None) -> np.ndarray:
         """Get the interval half-width for each sample.
@@ -1150,7 +1176,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         Endpoints are order statistics of ``{yhat_k(i)(x) - R_i}`` and
         ``{yhat_k(i)(x) + R_i}`` over all training residuals, where k(i) is
         the fold that held row i out and R_i its raw absolute OOS residual.
-        Every prediction row is treated as new (no ID routing).
+        Only for new rows: the fold models have seen the training rows.
 
         Args:
             fold_preds: Predictions of every fold model, shape ``(m, n_folds)``.

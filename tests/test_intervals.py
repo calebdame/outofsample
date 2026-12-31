@@ -7,8 +7,10 @@ import pandas as pd
 import pytest
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
+from sklearn.tree import DecisionTreeRegressor
 
 from outofsample import OOSConformalRegressor
+from outofsample._intervals import _shifted_order_stat
 from outofsample._rows import predict_rows
 
 
@@ -863,6 +865,46 @@ class TestResidualPredictorFolds:
         assert np.all(intervals[:, 1] >= intervals[:, 0])
 
 
+class TestCVPlusTrainingRows:
+    """All fold models but one were trained on a training row."""
+
+    @staticmethod
+    def _data(n, seed):
+        rng = np.random.RandomState(seed)
+        X = pd.DataFrame(rng.randn(n, 3), columns=list("abc")).assign(id=np.arange(n))
+        return X, X["a"].to_numpy() + rng.randn(n)
+
+    @pytest.mark.parametrize("normalize", [False, True])
+    @pytest.mark.parametrize("alpha", [0.1, 0.4])
+    def test_coverage_of_training_rows(self, alpha, normalize):
+        coverage = []
+        for seed in range(6):
+            X, y = self._data(300, seed)
+            model = OOSConformalRegressor(
+                DecisionTreeRegressor(random_state=0),  # fits its training rows exactly
+                interval_method="cv_plus",
+                alpha=alpha,
+                normalize=normalize,
+                random_state=seed,
+            ).fit(X, y)
+            coverage.append(model.coverage(X, y))
+        assert np.mean(coverage) == pytest.approx(1 - alpha, abs=0.03)
+
+    def test_training_and_new_rows_in_one_call(self):
+        X, y = self._data(300, 0)
+        kwargs = {"alpha": 0.2, "random_state": 0}
+        tree = DecisionTreeRegressor(max_depth=3, random_state=0)
+        plus = OOSConformalRegressor(tree, interval_method="cv_plus", **kwargs).fit(X, y)
+        cross = OOSConformalRegressor(tree, **kwargs).fit(X, y)
+        both = pd.concat([X, X.assign(id=X["id"] + 1000)]).sample(frac=1, random_state=0)
+        out = pd.DataFrame(plus.predict_interval(both), index=both["id"])
+        np.testing.assert_allclose(out.loc[X["id"]], cross.predict_interval(X))
+        new = plus.predict_interval(X.assign(id=X["id"] + 1000))
+        np.testing.assert_allclose(out.loc[X["id"] + 1000], new)
+        assert not np.allclose(new, cross.predict_interval(X))
+        assert plus.last_routing_["n_general"] == 300
+
+
 class TestCVPlusReference:
     """The CV+ endpoints must match a direct sort-based reference implementation."""
 
@@ -901,6 +943,19 @@ class TestCVPlusReference:
             model.predict_interval(new, alpha=alpha), expected, rtol=1e-12, atol=1e-12
         )
 
+    @pytest.mark.parametrize("seed", range(8))
+    def test_many_equal_residuals(self, seed):
+        """Exact fits and integer targets: hundreds of residuals are 0 or 1."""
+        rng = np.random.RandomState(seed)
+        lists = [np.sort(rng.randint(0, 3, rng.randint(1, 400)).astype(float)) for _ in range(5)]
+        shifts = rng.choice([0.0, 1.0, -1.0, 0.3, 1e-9], (60, 5))
+        sums = np.concatenate([shifts[:, [j]] + values for j, values in enumerate(lists)], axis=1)
+        sums.sort(axis=1)
+        for k in [0, 1, sums.shape[1] // 3, sums.shape[1] // 2, sums.shape[1] - 1]:
+            np.testing.assert_allclose(
+                _shifted_order_stat(shifts, lists, k), sums[:, k], rtol=0, atol=1e-12
+            )
+
     def test_coverage_curve_equals_single_calls(self):
         rng = np.random.RandomState(0)
         X = pd.DataFrame({"id": np.arange(300), "f0": rng.randn(300)})
@@ -920,7 +975,6 @@ class TestCVPlusReference:
 
     @pytest.mark.parametrize("alpha", [0.05, 0.1, 0.3])
     def test_matches_reference(self, alpha):
-        from sklearn.tree import DecisionTreeRegressor
 
         rng = np.random.RandomState(3)
         n = 150
