@@ -133,6 +133,23 @@ _CONFORMAL_CLASSIFIER_ATTRS = (
     "quantiles_",
     "general_quantile_",
 )
+
+_THRESHOLD_ATTRS = (
+    "classes_",
+    "n_features_in_",
+    "feature_names_in_",
+    "_pos_label_",
+    "_response_method_",
+    "best_threshold_",
+    "best_score_",
+    "best_score_interval_",
+    "best_threshold_interval_",
+    "optimistic_score_",
+    "constraint_score_",
+    "thresholds_",
+    "scores_",
+    "n_unscored_",
+)
 _CONFORMAL_RESIDUAL_PREDICTORS = (
     "residual_predictor_",
     "residual_predictor_upper_",
@@ -425,8 +442,13 @@ def _save_any(model: Any, save_dir: Path, store: _Store) -> None:
     from ._repeated import OOSRepeated
     from ._search import OOSSearch
     from ._stacking import _OOSStackingBase
+    from ._threshold import OOSThresholdClassifier
 
-    if isinstance(model, (OOSConformalQuantileRegressor, OOSConformalClassifier)):
+    if isinstance(model, OOSThresholdClassifier):
+        if not model.__sklearn_is_fitted__():
+            raise ValueError("Cannot save an unfitted model")
+        _save_threshold(model, save_dir, store)
+    elif isinstance(model, (OOSConformalQuantileRegressor, OOSConformalClassifier)):
         if not model.__sklearn_is_fitted__():
             raise ValueError("Cannot save an unfitted model")
         if isinstance(model, OOSConformalQuantileRegressor):
@@ -493,6 +515,7 @@ def _load_any(base: Path, store: _Store) -> Any:
         "OOSRepeated": _load_repeated,
         "OOSStackingClassifier": _load_stacking,
         "OOSStackingRegressor": _load_stacking,
+        "OOSThresholdClassifier": _load_threshold,
     }
     if wrapper not in loaders:
         raise ValueError(f"Unknown wrapper type in metadata: {wrapper!r}")
@@ -842,6 +865,26 @@ def _load_conformal_classifier(base: Path, store: _Store) -> Any:
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
     migrate_fitted_state(obj)
+    return obj
+
+
+def _save_threshold(model: Any, save_dir: Path, store: _Store) -> None:
+    _write_wrapper_meta(save_dir, "OOSThresholdClassifier", store)
+    _save_base(model.oos_classifier_, save_dir / "inner", store)
+    params = {k: v for k, v in model.get_params(deep=False).items() if k != "estimator"}
+    state = {"params": params, "attrs": _collect_attrs(model, _THRESHOLD_ATTRS)}
+    store.dump(state, save_dir, "state")
+
+
+def _load_threshold(base: Path, store: _Store) -> Any:
+    from ._threshold import OOSThresholdClassifier
+
+    state = store.load(base, "state")
+    inner = _load_any(base / "inner", store)
+    obj = OOSThresholdClassifier(estimator=inner.estimator, **state["params"])
+    obj.oos_classifier_ = inner
+    for k, v in state["attrs"].items():
+        setattr(obj, k, v)
     return obj
 
 

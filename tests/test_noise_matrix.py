@@ -28,6 +28,7 @@ from outofsample import (
     OOSRegressor,
     OOSStackingClassifier,
     OOSStackingRegressor,
+    OOSThresholdClassifier,
     OOSTransformer,
     routing_report,
 )
@@ -116,6 +117,10 @@ WRAPPERS = {
     "pipeline": (
         lambda **k: OOSPipeline([("s", StandardScaler()), ("t", _tree())], **k),
         _positive_score,
+    ),
+    "threshold": (
+        lambda **k: OOSThresholdClassifier(_tree(), n_resamples=20, **k),
+        lambda m, X: (m.predict(X) == 1).astype(float),
     ),
 }
 
