@@ -81,11 +81,10 @@ def tail_counts(pos_scores: np.ndarray, unl_scores: np.ndarray) -> tuple[np.ndar
         high. Rows with equal scores enter together.
     """
     scores = np.concatenate([pos_scores, unl_scores])
-    labeled = np.zeros(len(scores), dtype=bool)
-    labeled[: len(pos_scores)] = True
     order = np.argsort(-scores, kind="stable")
-    scores, labeled = scores[order], labeled[order]
-    last_of_tie = np.r_[scores[1:] != scores[:-1], True]
+    ranked = scores[order]
+    labeled = order < len(pos_scores)
+    last_of_tie = np.r_[ranked[1:] != ranked[:-1], True]
     return np.cumsum(labeled)[last_of_tie], np.cumsum(~labeled)[last_of_tie]
 
 
