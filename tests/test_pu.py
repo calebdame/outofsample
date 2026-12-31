@@ -204,8 +204,12 @@ class TestParallelFolds:
         sequential = OOSPUClassifier(_base_est(), **kwargs).fit(X, s)
         parallel = OOSPUClassifier(_base_est(), n_jobs=3, **kwargs).fit(X, s)
         assert parallel.pu_estimator_.n_jobs == 3
-        assert parallel.c_ == sequential.c_
-        np.testing.assert_array_equal(parallel.predict_proba(X), sequential.predict_proba(X))
+        # Same folds and models. Inside threads BLAS runs with fewer threads,
+        # which changes the last digits of a weighted fit on older NumPy
+        assert parallel.c_ == pytest.approx(sequential.c_, rel=1e-9)
+        np.testing.assert_allclose(
+            parallel.predict_proba(X), sequential.predict_proba(X), rtol=1e-9, atol=1e-12
+        )
 
     def test_model_pickled_without_the_parameter(self, pu_data):
         import pickle
