@@ -15,6 +15,7 @@ import pandas as pd
 from sklearn.utils.validation import check_is_fitted
 
 from ._binning import assign_bins, occupied_cuts
+from ._polars import like_input
 from ._prediction import routing_stats
 from ._rows import check_ids, predict_rows, route_rows
 from ._validation import extract_ids_and_features, validate_target
@@ -64,7 +65,7 @@ def coverage_curve(
                 "mean_width": float((intervals[:, 1] - intervals[:, 0]).mean()),
             }
         )
-    return pd.DataFrame(rows)
+    return like_input(X, pd.DataFrame(rows))
 
 
 def conditional_coverage(
@@ -137,7 +138,7 @@ def conditional_coverage(
                     "mean_width": float(widths[mask].mean()),
                 }
             )
-        return pd.DataFrame(rows)
+        return like_input(X, pd.DataFrame(rows))
 
     values = np.asarray(values, dtype=float)
     missing = np.isnan(values)
@@ -160,7 +161,7 @@ def conditional_coverage(
                 "mean_width": float(widths[mask].mean()),
             }
         )
-    return pd.DataFrame(rows)
+    return like_input(X, pd.DataFrame(rows))
 
 
 def _is_extra_column(model: Any, X: Any, by: Any) -> bool:

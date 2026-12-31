@@ -22,6 +22,7 @@ from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 
 from ._diagnostics import routing_report
+from ._polars import like_input, to_numpy, to_pandas
 from ._validation import extract_ids_and_features, validate_target
 
 _SCORES = ("self_confidence", "margin")
@@ -134,6 +135,8 @@ def suspicious_rows(
     only if the model was not trained on them, which the function cannot
     check; it warns when there are such rows.
     """
+    given = X
+    X, ids = to_pandas(X), to_numpy(ids)
     stats = _routing(model, X, ids)
     if _is_positive_unlabeled(model):
         raise ValueError(
@@ -176,7 +179,8 @@ def suspicious_rows(
     table.attrs["n_unscored"] = n_unscored
     # Stable sort, most suspicious first; rows without a score (NaN) go last
     order = np.argsort(-table["score"].to_numpy(), kind="stable")
-    return table.iloc[order]
+    # Polars has no index: the row position becomes the column "row"
+    return like_input(given, table.iloc[order], index="row")
 
 
 # ----------------------------------------------------------------------

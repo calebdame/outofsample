@@ -22,6 +22,8 @@ from scipy import sparse
 from scipy.sparse import csgraph
 from sklearn.model_selection import KFold
 
+from ._polars import to_numpy
+
 _TEMPORAL_TYPES = (datetime.date, datetime.timedelta, np.datetime64, np.timedelta64)
 
 
@@ -38,6 +40,7 @@ def as_id_array(ids: Any) -> np.ndarray:
     Returns:
         Array of IDs in their original type.
     """
+    ids = to_numpy(ids)
     arr = np.asarray(ids)
     if isinstance(ids, (list, tuple)):
         types = set(map(type, ids))

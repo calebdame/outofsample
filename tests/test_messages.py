@@ -1,8 +1,5 @@
 """Errors that name the problem and the way out."""
 
-import sys
-import types
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -58,14 +55,6 @@ def test_other_errors_of_a_splitter_are_kept(data):
 
     with pytest.raises(ValueError, match="own message"):
         OOSClassifier(LogisticRegression(), cv=Broken()).fit(*data)
-
-
-def test_polars_frame(data, monkeypatch):
-    module = types.ModuleType("polars.dataframe.frame")
-    frame = type("DataFrame", (), {"__module__": module.__name__})
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    with pytest.raises(TypeError, match=r"Polars input is not supported. Use X.to_pandas\(\)"):
-        OOSClassifier(LogisticRegression()).fit(frame(), data[1])
 
 
 def test_no_rows(data):

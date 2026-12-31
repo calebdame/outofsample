@@ -19,6 +19,7 @@ from ._binning import assign_bins, occupied_cuts
 from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
+from ._polars import to_pandas
 from ._prediction import drop_unscored
 from ._removed import ExplainsRemovedParameters, refuse_hybrid
 from ._routing import (
@@ -761,6 +762,7 @@ class OOSConformalRegressor(
 
     def _strip_mondrian_col(self, X: Any) -> Any:
         """Drop a non-numeric Mondrian column from the estimator's features."""
+        X = to_pandas(X)
         if (
             self.mondrian is not None
             and self.mondrian != "difficulty"
