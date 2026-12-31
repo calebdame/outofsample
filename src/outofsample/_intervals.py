@@ -26,6 +26,7 @@ from ._routing import (
     unit_codes,
 )
 from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
+from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import (
     extract_ids_and_features,
     reset_fitted_state,
@@ -91,7 +92,7 @@ def cross_conformal_quantiles(
     return per_fold, conformal_quantile(scores, alpha)
 
 
-class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
     """Cross-conformal prediction intervals for regression.
 
     Wraps an ``OOSRegressor`` and computes distribution-free prediction
@@ -274,7 +275,13 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         refresh_unsupported(self)
 
     def fit(
-        self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
     ) -> OOSConformalRegressor:
         """Fit the OOS regressor and compute conformal quantiles.
 
@@ -282,11 +289,13 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             X: Training data, optionally containing the ID column.
             y: Target values.
             ids: Explicit ID array when X does not contain an ID column.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to the underlying estimator's ``fit``.
 
         Returns:
             self
         """
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         conf_cv = self.conformal_cv
         is_int = isinstance(conf_cv, int) and not isinstance(conf_cv, bool)
         if not (is_int or conf_cv in ("cross", "hybrid")):

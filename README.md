@@ -429,7 +429,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 |---|---|---|---|
 | `estimator` | estimator | required | Any sklearn-compatible estimator |
 | `id_col` | str, int, None | `"id"` | Row identifier column. `None`: the index of a DataFrame if it is unique, else row positions |
-| `cv` | int or splitter | `5` | Number of folds |
+| `cv` | int, splitter or list | `5` | Number of folds, a scikit-learn splitter, or a list of `(train_idx, test_idx)` pairs |
 | `random_state` | int or None | `None` | Seed for splitting |
 | `stratified` | bool | `True` | Stratified folds for classifiers |
 | `group_col` | str or None | `None` | Group column for panel data. Keep it in `X` at predict time, so that new rows of known groups are matched to their fold |

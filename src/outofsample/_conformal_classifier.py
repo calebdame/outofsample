@@ -19,6 +19,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
 from ._intervals import cross_conformal_quantiles
+from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import reset_fitted_state, validate_target
 
 _METHODS = ("lac", "aps", "raps")
@@ -66,7 +67,7 @@ def class_scores(
     return scores
 
 
-class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     """Cross-conformal prediction sets from out-of-sample probabilities.
 
     Wraps an ``OOSClassifier``. The OOS probability of each training row's
@@ -223,18 +224,28 @@ class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator)
 
         refresh_unsupported(self)
 
-    def fit(self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any):
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
+    ):
         """Fit the OOS classifier and compute the conformal thresholds.
 
         Args:
             X: Training data, optionally containing the ID column.
             y: Class labels.
             ids: Explicit ID array when X does not contain an ID column.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to the underlying estimator's ``fit``.
 
         Returns:
             self
         """
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         self._validate_params()
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)

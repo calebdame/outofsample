@@ -19,6 +19,7 @@ from ._estimators import _OOSBase
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import id_keys
 from ._rows import fit_rows
+from ._sklearn import merge_sample_weight
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -109,7 +110,13 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         )
 
     def fit(
-        self, X: Any, y: Any = None, *, ids: Any | None = None, **fit_params: Any
+        self,
+        X: Any,
+        y: Any = None,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
     ) -> OOSTransformer:
         """Fit K fold transformers.
 
@@ -117,11 +124,13 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             X: Input data, optionally containing the ID column.
             y: Target values. Optional for unsupervised transformers.
             ids: Explicit ID array when X does not contain an ID column.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to the underlying transformer's ``fit``.
 
         Returns:
             self
         """
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         reset_fitted_state(self)
         X_features, id_array, groups = fit_rows(self, X, ids)
 

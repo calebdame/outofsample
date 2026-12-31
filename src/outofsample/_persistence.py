@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import numbers
 import platform
 import re
 import shutil
@@ -522,7 +523,7 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     meta: dict[str, Any] = {
         "estimator_type": _get_estimator_type(model),
         "id_col": model.id_col,
-        "cv": model.cv if isinstance(model.cv, int) else None,
+        "cv": int(model.cv) if isinstance(model.cv, numbers.Integral) else None,
         "random_state": None if stored_random_state else model.random_state,
         "stratified": model.stratified,
         "group_col": model.group_col,
@@ -570,7 +571,7 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
             store.dump(dict(group_map), save_dir, "group_map")
 
     # Custom CV splitter
-    if not isinstance(model.cv, int):
+    if not isinstance(model.cv, numbers.Integral):
         store.dump(model.cv, save_dir, "cv")
 
     # Fold models

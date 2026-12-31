@@ -8,6 +8,7 @@ scikit-learn-compatible estimator.
 from __future__ import annotations
 
 import inspect
+import numbers
 import warnings
 from typing import Any
 
@@ -35,6 +36,8 @@ from ._routing import (
     split_units,
 )
 from ._rows import fit_rows, predict_rows, route_rows
+from ._sklearn import WrapperTagsMixin, if_estimator_has, merge_sample_weight
+from ._splits import check_cv
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -60,7 +63,7 @@ def split_groups_message(n_split: int) -> str:
     )
 
 
-class _OOSBase(BaseEstimator):
+class _OOSBase(WrapperTagsMixin, BaseEstimator):
     """Private base implementing the K-fold out-of-sample pattern.
 
     Trains ``cv`` clones of the base estimator, tracks which fold scored
@@ -162,12 +165,13 @@ class _OOSBase(BaseEstimator):
             A tuple of ``(splitter, groups_array)`` where groups_array is
             the array to pass to ``splitter.split(..., groups=)``, or None.
         """
-        if not isinstance(self.cv, int):
+        cv = check_cv(self.cv)
+        if not isinstance(cv, int):
             # Custom splitter — use as-is, pass groups if available
-            return self.cv, groups
+            return cv, groups
 
         use_groups = groups is not None
-        n_splits = self.cv
+        n_splits = cv
 
         def _stratifiable() -> bool:
             # Stratify only for classifiers with a modest number of 1-D labels
@@ -419,7 +423,7 @@ class _OOSBase(BaseEstimator):
             True if no issue was found (always the case under ``strict=True``,
             which raises instead).
         """
-        if isinstance(self.cv, int) and len(self.id_to_fold_) == n_samples:
+        if isinstance(self.cv, numbers.Integral) and len(self.id_to_fold_) == n_samples:
             return True
         clean = True
 
@@ -751,7 +755,15 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         Set by prediction calls only; see also ``routing_report``.
     """
 
-    def fit(self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any) -> OOSClassifier:
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
+    ) -> OOSClassifier:
         """Fit the OOS classifier.
 
         Parameters
@@ -762,6 +774,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
             Target values.
         ids : array-like, optional
             Explicit ID array when ``X`` does not contain an ID column.
+        sample_weight : array-like, optional
+            Sample weights, passed to the underlying estimator's ``fit``.
         **fit_params
             Parameters passed to the underlying estimator's ``fit``.
 
@@ -769,7 +783,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         -------
         self
         """
-        return self._fit_impl(X, y, ids=ids, **fit_params)
+        return self._fit_impl(X, y, ids=ids, **merge_sample_weight(fit_params, sample_weight))
 
     def predict(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict class labels using the appropriate fold model.
@@ -787,6 +801,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         """
         return self._dispatch(X, ids, "predict")
 
+    @if_estimator_has("predict_proba")
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict class probabilities using the appropriate fold model.
 
@@ -803,6 +818,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         """
         return self._dispatch(X, ids, "predict_proba")
 
+    @if_estimator_has("decision_function")
     def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Compute decision function using the appropriate fold model.
 
@@ -878,7 +894,15 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         Set by prediction calls only; see also ``routing_report``.
     """
 
-    def fit(self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any) -> OOSRegressor:
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
+    ) -> OOSRegressor:
         """Fit the OOS regressor.
 
         Parameters
@@ -889,6 +913,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
             Target values.
         ids : array-like, optional
             Explicit ID array when ``X`` does not contain an ID column.
+        sample_weight : array-like, optional
+            Sample weights, passed to the underlying estimator's ``fit``.
         **fit_params
             Parameters passed to the underlying estimator's ``fit``.
 
@@ -896,7 +922,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         -------
         self
         """
-        return self._fit_impl(X, y, ids=ids, **fit_params)
+        return self._fit_impl(X, y, ids=ids, **merge_sample_weight(fit_params, sample_weight))
 
     def predict(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict target values using the appropriate fold model.
@@ -914,6 +940,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         """
         return self._dispatch(X, ids, "predict")
 
+    @if_estimator_has("decision_function")
     def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Compute decision function using the appropriate fold model.
 

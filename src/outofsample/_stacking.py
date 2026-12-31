@@ -37,6 +37,8 @@ from ._prediction import align_proba, assemble, routing_stats
 from ._refresh import group_fold_map
 from ._routing import id_keys, migrate_fitted_state, split_units
 from ._rows import fit_rows, predict_rows, route_rows
+from ._sklearn import WrapperTagsMixin, if_final_estimator_has
+from ._splits import _FixedSplitter
 from ._validation import (
     reset_fitted_state,
     validate_target,
@@ -45,7 +47,7 @@ from ._validation import (
 _STACK_METHODS = ("auto", "predict_proba", "decision_function", "predict")
 
 
-class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
+class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
     """Shared implementation of the OOS stacking estimators."""
 
     def __init__(
@@ -103,8 +105,6 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
             raise ValueError(
                 f"stack_method must be one of {_STACK_METHODS}, got {self.stack_method!r}"
             )
-        if isinstance(self.cv, bool) or (isinstance(self.cv, int) and self.cv < 2):
-            raise ValueError(f"cv must be an int >= 2 or a CV splitter, got {self.cv!r}")
 
     def _resolve_method(self, estimator: Any) -> str:
         """Pick the method whose output becomes the meta-features."""
@@ -119,6 +119,16 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
                 if hasattr(estimator, method):
                     return method
         return "predict"
+
+    def _wrapped_estimators(self) -> list[Any]:
+        return [est for _name, est in self.estimators or []]
+
+    def __sklearn_tags__(self) -> Any:
+        from sklearn.utils import TransformerTags
+
+        tags = super().__sklearn_tags__()
+        tags.transformer_tags = TransformerTags()  # ``transform`` gives the meta-features
+        return tags
 
     def refresh(self, X: Any, y: Any = None, **kwargs: Any) -> None:
         """Not supported: call ``fit`` on the full updated data instead.
@@ -141,7 +151,6 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         Returns:
             self
         """
-        from ._convenience import _FixedSplitter
         from ._estimators import _OOSBase
 
         reset_fitted_state(self)
@@ -166,7 +175,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         if self._is_clf:
             self.classes_ = np.unique(y_arr)
             if len(self.classes_) < 2:
-                raise ValueError("y must contain at least two classes")
+                raise ValueError("y must contain at least two classes, got one class")
 
         # One fold assignment shared by every base estimator and the meta-model
         temp = _OOSBase(
@@ -441,6 +450,19 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         assert result is not None
         return result
 
+    def fit_transform(self, X: Any, y: Any, *, ids: Any | None = None) -> np.ndarray:
+        """Fit and return the out-of-sample meta-features of the training rows.
+
+        Args:
+            X: Training data.
+            y: Target values.
+            ids: Explicit ID array.
+
+        Returns:
+            Meta-feature matrix (see ``transform``).
+        """
+        return self.fit(X, y, ids=ids).transform(X, ids=ids)
+
     def predict(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict with the out-of-sample stacked path of each row.
 
@@ -538,6 +560,7 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
     def _default_final_estimator(self) -> Any:
         return LogisticRegression()
 
+    @if_final_estimator_has("predict_proba")
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict class probabilities with each row's out-of-sample path.
 
@@ -549,10 +572,6 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
             Array of shape ``(n_samples, n_classes)``.
         """
         check_is_fitted(self)
-        if not hasattr(self.final_estimator_, "predict_proba"):
-            raise AttributeError(
-                f"{type(self.final_estimator_).__name__} does not implement predict_proba"
-            )
         return self._route(X, ids, "predict_proba")
 
     def score(self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any = None) -> float:

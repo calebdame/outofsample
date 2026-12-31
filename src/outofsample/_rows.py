@@ -73,7 +73,13 @@ def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
             rows (see ``training_id_kind``).
     """
     use_index = _has_index_ids(X)
+    X = to_dataframe(X)
     rows = _split(X, est, ids, use_index=use_index)
+    if rows.features.shape[1] == 0:
+        raise ValueError(
+            f"X has 0 feature(s) (shape={rows.features.shape}) while a minimum of 1 is "
+            "required. The ID and group columns are not features."
+        )
     if getattr(est, "group_col", None) is not None and rows.groups is None:
         raise ValueError(
             f"group_col '{est.group_col}' not found in X. "
@@ -149,10 +155,12 @@ def predict_rows(
     Returns:
         The rows; ``groups`` is None when X has no group column.
     """
+    has_index_ids = _has_index_ids(X)
+    X = to_dataframe(X)
     use_index = False
     if ids is None and est.id_col is None:
         source = _fitted_id_source(est)
-        use_index = source["kind"] == "index" and _has_index_ids(X)
+        use_index = source["kind"] == "index" and has_index_ids
         if check and not use_index:
             _check_positions(est, source, len(X), new_rows=new_rows)
     rows = _split(X, est, ids, use_index=use_index)
