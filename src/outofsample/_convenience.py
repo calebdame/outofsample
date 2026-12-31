@@ -312,7 +312,7 @@ class OOSPipeline:
                 group_col=self.group_col,
                 strict=self.strict,
             )
-            X_transformed = oos_t.fit_transform(X_current, y, ids=ids)
+            X_transformed = oos_t.fit_transform(X_current, y_arr, ids=ids)
             step_outputs.append(X_transformed)
 
             # Rebuild DataFrame with ID/group columns for next step
@@ -374,10 +374,10 @@ class OOSPipeline:
             )
         if fold_features is not None:
             self.final_estimator_._fit_impl(
-                X_current, y, ids=ids, _fold_features=fold_features, **fit_params
+                X_current, y_arr, ids=ids, _fold_features=fold_features, **fit_params
             )
         else:
-            self.final_estimator_.fit(X_current, y, ids=ids, **fit_params)
+            self.final_estimator_.fit(X_current, y_arr, ids=ids, **fit_params)
 
         return self
 

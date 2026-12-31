@@ -194,6 +194,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
             self
         """
         self._validate_params()
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)
         # 1. Fit inner OOS classifier
         self.oos_classifier_ = OOSClassifier(
@@ -207,7 +208,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
             group_col=self.group_col,
             strict=self.strict,
         )
-        self.oos_classifier_.fit(X, y, ids=ids, **fit_params)
+        self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
 
         # Copy sklearn attributes
         self.classes_ = self.oos_classifier_.classes_
@@ -227,7 +228,6 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         oos_fold_indices = oos_data["fold_indices"]
 
         # Recover true labels in fold order
-        y_arr = validate_target(y)
         all_oos_indices = np.concatenate(self.oos_classifier_.oos_index_)
         oos_y = y_arr[all_oos_indices]
 

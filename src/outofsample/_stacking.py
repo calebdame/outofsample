@@ -148,9 +148,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         reset_fitted_state(self)
         self._check_params()
         X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        y_arr = validate_target(y)
-        if y_arr.ndim != 1:
-            raise ValueError("OOS stacking supports 1-D targets only")
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         if len(X_features) != len(y_arr):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"

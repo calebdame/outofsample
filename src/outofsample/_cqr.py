@@ -262,7 +262,7 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         from ._convenience import _FixedSplitter
 
         X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        y_arr = validate_target(y)
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         groups = None
         if self.group_col is not None:
             if not (isinstance(X_features, pd.DataFrame) and self.group_col in X_features):
@@ -292,9 +292,9 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
             "strict": self.strict,
         }
         self.lower_regressor_ = OOSRegressor(estimator=lower_est, **common)
-        self.lower_regressor_.fit(X, y, ids=ids, **fit_params)
+        self.lower_regressor_.fit(X, y_arr, ids=ids, **fit_params)
         self.upper_regressor_ = OOSRegressor(estimator=upper_est, **common)
-        self.upper_regressor_.fit(X, y, ids=ids, **fit_params)
+        self.upper_regressor_.fit(X, y_arr, ids=ids, **fit_params)
 
         self.n_features_in_ = self.lower_regressor_.n_features_in_
         if hasattr(self.lower_regressor_, "feature_names_in_"):
@@ -420,7 +420,7 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
             Empirical coverage in [0, 1].
         """
         intervals = self.predict_interval(X, ids=ids, alpha=alpha)
-        y_arr = validate_target(y)
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         return float(np.mean((y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])))
 
     def interval_width(

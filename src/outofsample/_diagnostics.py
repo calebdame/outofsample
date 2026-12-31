@@ -48,7 +48,7 @@ def coverage_curve(
         ``empirical_coverage``, ``mean_width`` — one row per alpha.
     """
     alpha_grid = _DEFAULT_ALPHAS if alphas is None else tuple(alphas)
-    y_arr = validate_target(y)
+    y_arr = validate_target(y, single_output_for=type(model).__name__)
     rows = []
     for a in alpha_grid:
         intervals = model.predict_interval(X, ids=ids, alpha=a)
@@ -99,7 +99,7 @@ def conditional_coverage(
         ``n``, ``coverage``, ``mean_width``. For categorical variables,
         ``bin`` holds the category and the edge columns are NaN.
     """
-    y_arr = validate_target(y)
+    y_arr = validate_target(y, single_output_for=type(model).__name__)
     intervals = model.predict_interval(X, ids=ids, alpha=alpha)
     covered = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
     widths = intervals[:, 1] - intervals[:, 0]
