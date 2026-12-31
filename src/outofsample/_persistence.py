@@ -77,6 +77,7 @@ _CONFORMAL_ATTRS = (
     "conformal_scores_",
     "_score_fold_indices_",
     "mondrian_bin_edges_",
+    "_mondrian_missing_bin_",
     "mondrian_categories_",
     "mondrian_quantiles_",
     "mondrian_general_quantiles_",

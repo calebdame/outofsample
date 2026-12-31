@@ -33,7 +33,7 @@ from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
-from ._prediction import align_proba, routing_stats
+from ._prediction import align_proba, assemble, routing_stats
 from ._refresh import group_fold_map
 from ._routing import id_keys, migrate_fitted_state, split_units
 from ._rows import fit_rows, predict_rows, route_rows
@@ -357,7 +357,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         fold_rows: list[np.ndarray],
     ) -> None:
         n_samples = len(y_arr)
-        preds: np.ndarray | None = None
+        pred_parts = []
         probs: np.ndarray | None = None
         fold_indices = np.empty(n_samples, dtype=int)
         resolved = resolve_scoring(self.scoring, self._is_clf, strict=self.strict)
@@ -367,9 +367,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
             meta = self.meta_models_[k]
             meta_X = self._meta_input(Z_outer[rows], X_features.iloc[rows])
             p = np.asarray(meta.predict(meta_X))
-            if preds is None:
-                preds = np.empty(n_samples, dtype=p.dtype)
-            preds[rows] = p
+            pred_parts.append((rows, p))
             fold_prob = None
             if self._is_clf and hasattr(meta, "predict_proba"):
                 fold_prob = align_proba(meta.predict_proba(meta_X), meta.classes_, self.classes_)
@@ -382,7 +380,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
                     y_arr[rows], p, fold_prob, self._is_clf, resolved, classes=classes
                 )
             )
-        assert preds is not None
+        preds = assemble(n_samples, pred_parts)
         overall = compute_fold_metrics(y_arr, preds, probs, self._is_clf, resolved, classes=classes)
         self.cv_results_ = {"overall": overall, "folds": per_fold}
         self._oos_ids_ = id_array
@@ -416,16 +414,13 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
 
     def _route(self, X: Any, ids: Any | None, method: str) -> np.ndarray:
         """Route each row through its fold path (or the general path) and call ``method``."""
-        result: np.ndarray | None = None
-        for rows, n_rows, meta, meta_X in self._routed_meta_inputs(X, ids):
+        parts = []
+        for rows, _n_rows, meta, meta_X in self._routed_meta_inputs(X, ids):
             out = np.asarray(getattr(meta, method)(meta_X))
             if method == "predict_proba":
                 out = align_proba(out, meta.classes_, self.classes_)
-            if result is None:
-                result = np.empty((n_rows, *out.shape[1:]), dtype=out.dtype)
-            result[rows] = out
-        assert result is not None
-        return result
+            parts.append((rows, out))
+        return assemble(sum(len(rows) for rows, _out in parts), parts)
 
     def transform(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Return the meta-features each row is scored with (routed like ``predict``).
