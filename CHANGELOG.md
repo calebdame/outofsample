@@ -16,6 +16,7 @@
 - `OOSPUClassifier(method="weighted")` keeps groups together in its second stage as well
 - Bagging `OOSPUClassifier` models trained on repeated IDs use the right out-of-bag models after `save_model`/`load_model`
 - `calibration_cv=<int>`/`"hybrid"` and `conformal_cv=<int>` keep rows that share an ID or a group in the same sub-fold. A row was calibrated by a calibrator that had seen other rows of its ID (AUC 0.59 on noise with six rows per ID), and conformal margins contained the residuals of the same ID
+- `OOSPipeline` with an integer `id_col` used a feature as the ID from the second step on, and dropped it from the features (accuracy 0.52 instead of 0.99). IDs and groups are now taken from `X` once and passed to every step. Such a pipeline saved by 1.1.0 refuses to predict and must be fitted again
 
 ### Changed
 
