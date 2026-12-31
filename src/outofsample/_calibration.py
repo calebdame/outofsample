@@ -17,6 +17,7 @@ are supported:
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -46,6 +47,10 @@ from ._venn_abers import venn_abers_interval, venn_abers_table
 _PLATT_ALIASES = frozenset({"sigmoid", "platt"})
 
 
+_AUTO_METHODS = ("platt", "beta", "isotonic", "temperature")
+_METHODS = ("auto", "beta", "sigmoid", "platt", "isotonic", "temperature", "venn-abers")
+
+
 class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     """Calibrated out-of-sample classifier.
 
@@ -69,6 +74,15 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
               logistic regression without penalty on the log-odds of the
               score, with Platt's smoothed targets. 2 parameters.
             - ``"isotonic"`` — Isotonic regression. Non-parametric.
+            - ``"venn-abers"`` — Venn-ABERS, binary targets only. Also gives
+              probability intervals (``predict_proba_interval``).
+            - ``"temperature"`` — divides the log-odds by one number. It
+              cannot shift the average probability, so a model that is too
+              high or too low on average stays so.
+            - ``"auto"`` — Platt, beta, isotonic or temperature, whichever
+              has the best cross-validated Brier score on the pooled
+              out-of-sample scores. Every fold uses the same method
+              (``best_calibration_method_``).
         calibration_cv: Calibration strategy. One of:
             - ``"cross"`` (default) — Cross-calibration: calibrator i trained
               on OOS predictions from all folds except fold i.
@@ -83,6 +97,14 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         hybrid_cv_cal: Number of sub-folds for the CV-calibrate component
             when ``calibration_cv="hybrid"``. Default 2. Ignored for other
             calibration_cv values.
+
+    Note:
+        Each fold has its own calibrator, because a calibrator must not see
+        the rows it scores. With few rows of the rarest class these
+        calibrators differ by chance, and the calibrated scores rank the
+        training rows a little worse than the raw scores. ``fit`` warns below
+        25 such rows per calibrator (100 for isotonic and Venn-ABERS). New
+        rows share one calibrator and keep their ranking.
 
     Attributes:
         oos_classifier_: The fitted inner OOSClassifier.
@@ -135,7 +157,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             stratified: Use StratifiedKFold for binary targets.
             verbose: 0 = silent, 1 = progress bar.
             scoring: Metrics to compute. String, list, dict, or None.
-            calibration_method: ``"beta"``, ``"sigmoid"``/``"platt"``, or ``"isotonic"``.
+            calibration_method: ``"platt"`` (or ``"sigmoid"``), ``"beta"``, ``"isotonic"``,
+                ``"venn-abers"``, ``"temperature"`` or ``"auto"``.
             calibration_cv: ``"cross"``, ``"hybrid"``, or an int >= 2.
             hybrid_cv_cal: Sub-fold count for hybrid's CV-calibrate component.
             group_col: Column name for group-aware fold splitting.
@@ -223,6 +246,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         fit_params = merge_sample_weight(fit_params, sample_weight)
         self._validate_params()
         y_arr = validate_target(y, single_output_for=type(self).__name__)
+        if self.calibration_method == "venn-abers" and len(np.unique(y_arr)) > 2:
+            raise ValueError("calibration_method='venn-abers' supports binary classification only")
         reset_fitted_state(self)
         # 1. Fit inner OOS classifier
         self.oos_classifier_ = OOSClassifier(
@@ -278,6 +303,13 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
 
         oos_units = unit_codes(oos_ids, oos_groups)
 
+        self._method_ = self.calibration_method
+        if self.calibration_method == "auto":
+            self._method_ = self._choose_method(
+                oos_probs, oos_y, oos_w, oos_fold_indices, oos_units, is_binary
+            )
+            self.best_calibration_method_ = self._method_
+
         # 3. Dispatch to calibration strategy
         if isinstance(self.calibration_cv, int):
             self._fit_cv_calibrate(
@@ -317,11 +349,49 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         # 4. General model calibrator — trained on raw OOS probs
         # (not fold-calibrated probs, to avoid indirect leakage through fold calibrators)
         self.general_calibrator_ = self._fit_calibrator(oos_probs, oos_y, oos_w, is_binary)
+        self._warn_if_few_cases(oos_y, oos_fold_indices)
 
         return self
 
+    def _warn_if_few_cases(self, y: np.ndarray, folds: np.ndarray) -> None:
+        """Warn when the calibrators of the folds must differ by chance.
+
+        A calibrated probability has a relative error of about ``1 / sqrt(m)``
+        for ``m`` rows of the rarer class. The calibrator of every fold has its
+        own error, so rows of different folds are ranked against each other with
+        this error on top. In simulations the ROC AUC of the training rows drops
+        by about ``0.16 / m`` with Platt scaling and by 0.02 with isotonic
+        regression at ``m = 100``.
+        """
+        # Rows of each class (first axis) in the calibration set of each fold
+        n = folds.max() + 1
+        cases = np.stack([np.bincount(folds[y == c], minlength=n) for c in self.classes_])
+        if isinstance(self.cv, TimeFolds):
+            cases = cases[:, :1]  # the first calibrator has the fewest rows
+        elif isinstance(self.calibration_cv, int):
+            cases = cases * (self.calibration_cv - 1) // self.calibration_cv
+        else:
+            cases = cases.sum(axis=1, keepdims=True) - cases
+        fewest = int(np.minimum(cases, cases.sum(axis=0) - cases).min())
+        needed = 100 if self._method_ in ("isotonic", "venn-abers") else 25
+        if fewest < needed:
+            warnings.warn(
+                f"The smallest calibration set has about {fewest} rows of the rarest class; "
+                f"calibration_method={self._method_!r} needs about {needed}. The calibrators of "
+                "the folds differ by chance, which lowers the ranking (ROC AUC) of the training "
+                "rows. Rank them with the uncalibrated scores, or use fewer sub-folds, "
+                "calibration_method='platt' or more data.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def _validate_params(self) -> None:
         """Validate constructor parameters (at fit time, per sklearn convention)."""
+        if self.calibration_method not in _METHODS:
+            raise ValueError(
+                f"Unknown calibration_method {self.calibration_method!r}. "
+                f"Supported: {', '.join(map(repr, _METHODS))}."
+            )
         cal_cv = self.calibration_cv
         is_int = isinstance(cal_cv, int) and not isinstance(cal_cv, bool)
         if not (is_int or cal_cv in ("cross", "hybrid")):
@@ -657,7 +727,12 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
     # ------------------------------------------------------------------
 
     def _fit_calibrator(
-        self, probs: np.ndarray, y: np.ndarray, w: np.ndarray | None, is_binary: bool
+        self,
+        probs: np.ndarray,
+        y: np.ndarray,
+        w: np.ndarray | None,
+        is_binary: bool,
+        method: str | None = None,
     ) -> Any:
         """Fit a calibrator on probability estimates.
 
@@ -666,116 +741,61 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             y: True labels.
             w: Sample weights, or None.
             is_binary: Whether this is binary classification.
+            method: Calibration method; the one of this model by default.
 
         Returns:
             Fitted calibrator (tuple for binary, list of tuples for multiclass).
         """
-        method = self.calibration_method
+        if method is None:
+            method = self._method_
 
         if is_binary:
             p = probs[:, 1] if probs.ndim == 2 else probs
             # Calibrators regress on 0/1; column 1 is the probability of classes_[1]
             y_binary = (y == self.classes_[1]).astype(int)
-            return self._fit_single_calibrator(p, y_binary, method, w)
+            return fit_single_calibrator(p, y_binary, method, w)
         else:
-            if method == "venn-abers":
-                raise ValueError(
-                    "calibration_method='venn-abers' supports binary classification only"
-                )
             calibrators = []
             for cls_idx in range(probs.shape[1]):
                 p = probs[:, cls_idx]
                 y_binary = (y == self.classes_[cls_idx]).astype(int)
-                calibrators.append(self._fit_single_calibrator(p, y_binary, method, w))
+                calibrators.append(fit_single_calibrator(p, y_binary, method, w))
             return calibrators
 
-    def _fit_single_calibrator(
-        self, p: np.ndarray, y: np.ndarray, method: str, w: np.ndarray | None = None
-    ) -> tuple[str, Any]:
-        """Fit a single calibrator on 1D probabilities vs binary labels.
+    def _choose_method(
+        self,
+        probs: np.ndarray,
+        y: np.ndarray,
+        w: np.ndarray | None,
+        folds: np.ndarray,
+        units: np.ndarray,
+        is_binary: bool,
+    ) -> str:
+        """The method with the best cross-validated Brier score, for ``"auto"``.
 
-        Args:
-            p: 1D array of predicted probabilities.
-            y: 1D array of binary labels.
-            method: Calibration method name.
-            w: Sample weights, or None.
-
-        Returns:
-            Tuple of ``(method_name, fitted_model)``.
+        It is chosen once, on the pooled out-of-sample scores, and used by every
+        calibrator. Different methods in different folds would make the scores
+        of rows from different folds hard to compare. With ``TimeFolds`` only
+        the first scored block is used, which is earlier than every row that
+        gets a calibrated score. Rows that share an ID or a group stay together.
         """
-        if method == "auto":
-            return self._fit_auto_calibrator(p, y, w)
-        return fit_single_calibrator(p, y, method, w)
-
-    def _fit_auto_calibrator(
-        self, p: np.ndarray, y: np.ndarray, w: np.ndarray | None = None
-    ) -> tuple[str, Any]:
-        """Pick the calibration method with the best cross-validated Brier score.
-
-        Selection uses a small stratified K-fold CV over the calibration data.
-        In-sample selection would nearly always favor isotonic (the most
-        flexible method) even when a 1-3 parameter method generalizes better.
-        The winning method is refit on all data. Falls back to in-sample
-        selection when the data is too small to split.
-
-        Args:
-            p: 1D array of predicted probabilities.
-            y: 1D array of binary labels.
-
-        Returns:
-            Tuple of ``(method_name, fitted_model)`` for the best method.
-        """
-        from sklearn.model_selection import StratifiedKFold
-
-        candidates = ["platt", "beta", "isotonic", "temperature"]
-
-        n_pos = int(np.sum(y == 1))
-        n_neg = len(y) - n_pos
-        n_splits = min(3, n_pos, n_neg)
-
-        best_brier = np.inf
-        best_method = None
-
-        if n_splits >= 2:
-            splitter = StratifiedKFold(
-                n_splits=n_splits, shuffle=True, random_state=self.random_state
-            )
-            splits = list(splitter.split(p.reshape(-1, 1), y))
-            for candidate in candidates:
-                try:
-                    briers = []
-                    for train_idx, test_idx in splits:
-                        cal = self._fit_single_calibrator(
-                            p[train_idx], y[train_idx], candidate, _take(w, train_idx)
-                        )
-                        cal_probs = self._apply_single_calibrator(cal, p[test_idx])
-                        briers.append(_brier(y[test_idx], cal_probs, _take(w, test_idx)))
-                    brier = float(np.mean(briers))
-                except Exception:
-                    continue
-                if brier < best_brier:
-                    best_brier = brier
-                    best_method = candidate
-        else:
-            # Too few samples per class to cross-validate — in-sample fallback
-            for candidate in candidates:
-                try:
-                    cal = self._fit_single_calibrator(p, y, candidate, w)
-                    brier = _brier(y, self._apply_single_calibrator(cal, p), w)
-                except Exception:
-                    continue
-                if brier < best_brier:
-                    best_brier = brier
-                    best_method = candidate
-
-        if best_method is None:
-            best_method = "platt"
-
-        if not hasattr(self, "best_calibration_method_"):
-            self.best_calibration_method_ = best_method
-
-        # Refit the winning method on all calibration data
-        return self._fit_single_calibrator(p, y, best_method, w)
+        rows = np.flatnonzero(folds == 0) if isinstance(self.cv, TimeFolds) else np.arange(len(y))
+        splits = subfold_splits(units[rows], 5, np.random.RandomState(self.random_state))
+        if splits is None:
+            return "platt"
+        truth = (y[:, None] == self.classes_).astype(float)
+        errors = {}
+        for method in _AUTO_METHODS:
+            error = np.empty(len(rows))
+            for train, test in splits:
+                fit_rows, test_rows = rows[train], rows[test]
+                calibrator = self._fit_calibrator(
+                    probs[fit_rows], y[fit_rows], _take(w, fit_rows), is_binary, method
+                )
+                calibrated = self._apply_calibrator(calibrator, probs[test_rows], is_binary)
+                error[test] = ((calibrated - truth[test_rows]) ** 2).sum(axis=1)
+            errors[method] = float(np.average(error, weights=_take(w, rows)))
+        return min(errors, key=lambda m: errors[m])
 
     def _apply_calibrator(self, calibrator: Any, probs: np.ndarray, is_binary: bool) -> np.ndarray:
         """Apply a fitted calibrator to raw probabilities.
@@ -790,27 +810,15 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         """
         if is_binary:
             p = probs[:, 1] if probs.ndim == 2 else probs
-            cal_p = self._apply_single_calibrator(calibrator, p)
+            cal_p = apply_single_calibrator(calibrator, p)
             return np.column_stack([1 - cal_p, cal_p])
         else:
             cal_probs = np.empty_like(probs)
             for cls_idx, cal in enumerate(calibrator):
-                cal_probs[:, cls_idx] = self._apply_single_calibrator(cal, probs[:, cls_idx])
+                cal_probs[:, cls_idx] = apply_single_calibrator(cal, probs[:, cls_idx])
             row_sums = cal_probs.sum(axis=1, keepdims=True)
             row_sums = np.maximum(row_sums, 1e-10)
             return cal_probs / row_sums
-
-    def _apply_single_calibrator(self, calibrator: tuple[str, Any], p: np.ndarray) -> np.ndarray:
-        """Apply a single calibrator to 1D probabilities.
-
-        Args:
-            calibrator: Tuple of ``(method_name, fitted_model)``.
-            p: 1D array of probabilities.
-
-        Returns:
-            1D array of calibrated probabilities.
-        """
-        return apply_single_calibrator(calibrator, p)
 
 
 # ----------------------------------------------------------------------
@@ -884,10 +892,6 @@ def _fit_logistic(
 
 def _take(weight: np.ndarray | None, rows: np.ndarray) -> np.ndarray | None:
     return None if weight is None else weight[rows]
-
-
-def _brier(y: np.ndarray, prob: np.ndarray, weight: np.ndarray | None) -> float:
-    return float(np.average((prob - y) ** 2, weights=weight))
 
 
 def fit_single_calibrator(

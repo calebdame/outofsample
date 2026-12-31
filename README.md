@@ -148,13 +148,24 @@ calibrated_probs = model.predict_proba(X)
 
 | Method | Description |
 |---|---|
-| `"auto"` | Fits all methods, picks best by Brier score |
+| `"auto"` | The best of Platt, beta, isotonic and temperature by cross-validated Brier score. Chosen once and used in every fold (`best_calibration_method_`) |
 | `"platt"` (default) | Platt scaling on the log-odds, no penalty (2 params) |
 | `"beta"` | Beta calibration (3 params, captures asymmetry) |
 | `"isotonic"` | Non-parametric, monotonic |
-| `"temperature"` | Single scaling parameter |
+| `"temperature"` | Divides the log-odds by one number. Cannot correct a score that is too high or too low on average |
+| `"venn-abers"` | Binary only. Also gives probability intervals with `predict_proba_interval` |
 
 Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended. `sample_weight` is used for the model and the calibrators.
+
+**Few positives.** Each fold has its own calibrator, because a calibrator must not see the rows it scores. These calibrators differ by chance, so calibration lowers the ranking of the training rows a little. What counts is the number of rows of the rarest class per calibrator:
+
+| Rarest class, rows per calibrator | 8 | 16 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| Loss of ROC AUC, Platt | 0.021 | 0.010 | 0.005 | 0.003 | 0.001 | 0.001 |
+| Loss of ROC AUC, beta | 0.029 | 0.013 | 0.006 | 0.003 | 0.002 | 0.001 |
+| Loss of ROC AUC, isotonic | 0.072 | 0.050 | 0.034 | 0.023 | 0.015 | 0.010 |
+
+(Simulated scores with an AUC of 0.75, 5 folds, 2% positives; the loss is about the same at 10% and 30%.) `fit` warns below 25 rows, and below 100 for isotonic and Venn-ABERS. To rank such training rows, use the uncalibrated scores: `model.oos_classifier_.predict_proba(X)`. New rows share one calibrator, so their ranking does not change.
 
 ## Conformal Prediction Intervals
 

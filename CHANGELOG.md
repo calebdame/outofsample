@@ -38,6 +38,7 @@
 - Conformal ranks are no longer one too high through rounding (e.g. n=9, alpha=0.7), and `OOSConformalQuantileRegressor.predict` returns the midpoint of the quantile models where the interval is infinite, not NaN
 - `group_col` works with IDs that occur in several groups: these groups share a fold. `fit` used to refuse such data
 - `interval_method="cv_plus"` scores training rows with the model that held them out. It used all fold models, most of which were trained on the row, so the coverage on training data was up to 1.0
+- `calibration_method="auto"` chooses one method on the pooled out-of-sample scores and uses it in every fold. It chose per calibrator, so the folds could use different methods and `best_calibration_method_` named only one of them
 
 ### Changed
 
@@ -67,6 +68,8 @@
 - `OOSPUClassifier` calibrates with `calibration_method="isotonic"` by default (was `"platt"`). With the true `c`, isotonic calibration gave the best corrected probabilities on the study data (Brier score 0.118, against 0.123 for Platt scaling on the log-odds and 0.152 for the Platt scaling of 1.1.0)
 - `OOSPUClassifier(method="bagging")` moves every bag score from the class balance of its bag to that of the data before averaging, so `oos_scores_` estimates `P(s=1|x)` and `c_` is the labeling propensity `P(s=1|y=1)` as for the other methods. Bag scores were probabilities for the rebalanced bag, and `c_` was 0.56 to 0.71 for a true 0.1. Models saved by earlier versions keep their scale
 - The documentation no longer promises a coverage of at least `1 - alpha` for new rows. It is close to that for most models, but the general model is not one of the models whose errors set the width: a linear regression with 100 rows and 100 features covers 66% at a target of 90%. `interval_method="cv_plus"` covers at least `1 - 2 * alpha` for any model
+- `OOSCalibratedClassifier` warns when a calibrator has fewer than 25 rows of the rarest class (100 for isotonic and Venn-ABERS). The calibrators of the folds then differ by chance, and the training rows are ranked worse than by the raw scores. The README has the size of the effect
+- An unknown `calibration_method`, and `"venn-abers"` with more than two classes, raise before the models are fitted
 
 ## 1.1.0 (2026-12-04)
 
