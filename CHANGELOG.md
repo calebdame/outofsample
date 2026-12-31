@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Datetime IDs always match themselves. With `datetime64[ns]` IDs (the default in pandas 2) every training row was silently scored by the general model, i.e. in-sample; the same happened when the unit or type changed between `fit` and `predict` (`ns` vs `us`, `date` vs `datetime`). All wrappers now normalize IDs with one shared function: dates and datetimes match by value in any unit, time-zone-aware datetimes match by instant. Models saved by earlier versions are corrected when they are loaded
+- `OOSPipeline` keeps the time zone of ID and group columns between steps
+- Datetime IDs with sub-microsecond parts and time-zone-aware datetime IDs can be saved with `format="skops"` without listing extra trusted types
+
+### Changed
+
+- IDs that cannot identify a row are refused under `strict=True` (a warning with `strict=False`), at `fit` and at prediction time: missing IDs (NaN, NaT, None), and float IDs from 2^53 on, which no longer equal the integers they came from. `bytes` and `str` IDs, and time-zone-aware and naive datetimes, are no longer treated as the same type
+- `id_to_fold_` and `group_to_fold_` hold `datetime.datetime` keys for every kind of date or datetime ID (UTC when time-zone-aware)
+
 ## 1.1.0 (2026-12-04)
 
 Minor release: the strict-mode behavior changes below are why this is 1.1.0 rather than a patch.

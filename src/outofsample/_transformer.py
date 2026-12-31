@@ -18,11 +18,13 @@ from sklearn.utils.validation import check_is_fitted
 from ._estimators import _OOSBase
 from ._prediction import dispatch_predict
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
+from ._routing import id_keys
 from ._validation import (
     extract_ids_and_features,
     reset_fitted_state,
     slice_fit_params,
     string_feature_names,
+    training_id_kind,
     validate_target,
 )
 
@@ -132,7 +134,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = self._validated_id_kind(id_array)
+        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
 
         # Extract group column if specified
         groups = None
@@ -201,7 +203,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             self.train_ids_.append(id_array[train_idx])
             self.oos_ids_.append(fold_oos_ids)
             self.oos_index_.append(oos_idx)
-            self.id_to_fold_.update(dict.fromkeys(fold_oos_ids.tolist(), fold))
+            self.id_to_fold_.update(dict.fromkeys(id_keys(fold_oos_ids), fold))
 
             # OOS transform — write directly to pre-allocated array
             oos_transformed = model.transform(X_oos)

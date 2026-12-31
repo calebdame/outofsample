@@ -34,10 +34,12 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, routing_stats
+from ._routing import id_keys, migrate_fitted_state, route_ids
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
     reset_fitted_state,
+    training_id_kind,
     validate_target,
 )
 
@@ -80,6 +82,10 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "final_estimator_")
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        migrate_fitted_state(self)
 
     # ------------------------------------------------------------------
     # Fit
@@ -149,7 +155,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = _OOSBase._validated_id_kind(id_array)
+        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
 
         groups = None
         if self.group_col is not None:
@@ -207,7 +213,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
             warnings.warn(message, UserWarning, stacklevel=2)
 
         fold_rows = [np.flatnonzero(fold_of_row == k) for k in range(n_folds)]
-        self.id_to_fold_ = dict(zip(id_array.tolist(), fold_of_row.tolist(), strict=True))
+        self.id_to_fold_ = dict(zip(id_keys(id_array), fold_of_row.tolist(), strict=True))
         self.named_estimators_ = {}
         self.stack_methods_ = []
         self.base_models_ = []
@@ -268,8 +274,14 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
                 "splitter. Stacking needs every row held out exactly once (a partition, "
                 "e.g. an integer cv or KFold/GroupKFold)."
             )
-        id_folds = pd.Series(fold_of_row).groupby(pd.Series(id_array)).nunique()
-        n_split = int((id_folds > 1).sum())
+        first_fold: dict[Any, int] = {}
+        n_split = len(
+            {
+                key
+                for key, fold in zip(id_keys(id_array), fold_of_row.tolist(), strict=True)
+                if first_fold.setdefault(key, fold) != fold
+            }
+        )
         if n_split:
             message = (
                 f"{n_split} IDs have rows in several folds: their predictions are not "
@@ -387,7 +399,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
         check_id_kind(self._id_kind_, id_array, strict=self.strict)
         if self.group_col is not None and self.group_col in X_features.columns:
             X_features = X_features.drop(columns=[self.group_col])
-        fold_indices = np.array([self.id_to_fold_.get(id_, -1) for id_ in id_array.tolist()])
+        fold_indices = route_ids(self.id_to_fold_, id_array)
         self.last_routing_ = routing_stats(fold_indices, len(self.meta_models_))
         return X_features, fold_indices
 

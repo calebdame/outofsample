@@ -22,6 +22,7 @@ JSON in both formats.
 
 from __future__ import annotations
 
+import datetime
 import json
 import platform
 import shutil
@@ -32,7 +33,15 @@ from typing import Any
 
 import joblib
 import numpy as np
+import pandas as pd
 from sklearn.base import clone
+
+from ._routing import (
+    id_keys,
+    migrate_fitted_state,
+    migrate_id_map,
+    migrate_pipeline_state,
+)
 
 # Wrapper-specific fitted attributes persisted for each composite type.
 # Inner OOS models are stored recursively in subdirectories, not here.
@@ -486,12 +495,12 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
 
     # ID → fold mapping as compact arrays (JSON would explode for large data)
     folds_arr = np.array(list(model.id_to_fold_.values()), dtype=np.int32)
-    ids_arr = _lossless_id_array(list(model.id_to_fold_.keys()))
-    if ids_arr is not None:
-        np.savez_compressed(save_dir / "id_map.npz", ids=ids_arr, folds=folds_arr)
+    packed = _pack_ids(list(model.id_to_fold_.keys()))
+    if packed is not None:
+        np.savez_compressed(save_dir / "id_map.npz", folds=folds_arr, **packed)
         _remove_stems(save_dir, "id_map")
     else:
-        # IDs such as datetimes or tuples have no lossless numpy form; a
+        # IDs such as tuples or UUIDs have no lossless numpy form; a
         # string fallback would silently stop matching at predict time and
         # route every training row to the general model (in-sample)
         store.dump(dict(model.id_to_fold_), save_dir, "id_map")
@@ -503,9 +512,9 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     group_map = getattr(model, "group_to_fold_", None)
     if group_map is not None:
         g_folds = np.array(list(group_map.values()), dtype=np.int32)
-        g_arr = _lossless_id_array(list(group_map.keys()))
-        if g_arr is not None:
-            np.savez_compressed(save_dir / "group_map.npz", groups=g_arr, folds=g_folds)
+        packed = _pack_ids(list(group_map.keys()), name="groups")
+        if packed is not None:
+            np.savez_compressed(save_dir / "group_map.npz", folds=g_folds, **packed)
         else:
             store.dump(dict(group_map), save_dir, "group_map")
 
@@ -529,7 +538,6 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     """Reconstruct a base OOS wrapper from ``base``."""
     from ._estimators import OOSClassifier, OOSRegressor
     from ._transformer import OOSTransformer
-    from ._validation import id_kind
 
     est_type = meta.get("estimator_type", "classifier")
 
@@ -573,11 +581,11 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     if "classes" in meta:
         obj.classes_ = np.array(meta["classes"])
 
-    # ID mapping — npz arrays (tolist() restores native Python key types)
+    # ID mapping — npz arrays
     id_map_path = base / "id_map.npz"
     if id_map_path.exists():
         with np.load(id_map_path, allow_pickle=False) as data:
-            obj.id_to_fold_ = dict(zip(data["ids"].tolist(), data["folds"].tolist(), strict=True))
+            obj.id_to_fold_ = dict(zip(_unpack_ids(data), data["folds"].tolist(), strict=True))
     elif store.exists(base, "id_map"):
         obj.id_to_fold_ = store.load(base, "id_map")
     else:
@@ -593,14 +601,11 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
                 obj.id_to_fold_[k] = int(v)
 
     # Kind of the training IDs, used to reject mismatched prediction IDs.
-    # Older artifacts do not record it; derive it from the keys, packed into
-    # an object array so tuple IDs are not read as a 2-D numeric array
+    # Older artifacts do not record it (it is then derived from the keys) or
+    # hold keys that are not normalized
     if meta.get("id_kind"):
         obj._id_kind_ = meta["id_kind"]
-    elif obj.id_to_fold_:
-        keys = np.empty(len(obj.id_to_fold_), dtype=object)
-        keys[:] = list(obj.id_to_fold_.keys())
-        obj._id_kind_ = id_kind(keys)
+    migrate_fitted_state(obj)
 
     # Fold models
     n_folds = meta.get("n_folds", 0)
@@ -623,10 +628,10 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
         if (base / "group_map.npz").exists():
             with np.load(base / "group_map.npz", allow_pickle=False) as data:
                 obj.group_to_fold_ = dict(
-                    zip(data["groups"].tolist(), data["folds"].tolist(), strict=True)
+                    zip(_unpack_ids(data, name="groups"), data["folds"].tolist(), strict=True)
                 )
         elif store.exists(base, "group_map"):
-            obj.group_to_fold_ = store.load(base, "group_map")
+            obj.group_to_fold_ = migrate_id_map(store.load(base, "group_map"))
 
     # OOS tracking not persisted — set to None so accessors fail clearly
     obj.oos_ids_ = None
@@ -660,6 +665,7 @@ def _load_calibrated(base: Path, store: _Store) -> Any:
     obj.oos_classifier_ = inner
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
+    migrate_fitted_state(obj)
     return obj
 
 
@@ -688,6 +694,7 @@ def _load_conformal(base: Path, store: _Store) -> Any:
     obj.oos_regressor_ = inner
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
+    migrate_fitted_state(obj)
     for attr in _CONFORMAL_RESIDUAL_PREDICTORS:
         pred_dir = base / attr.rstrip("_")
         if pred_dir.exists():
@@ -732,6 +739,7 @@ def _load_conformal_classifier(base: Path, store: _Store) -> Any:
     obj.oos_classifier_ = inner
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
+    migrate_fitted_state(obj)
     return obj
 
 
@@ -752,9 +760,9 @@ def _save_pu(model: Any, save_dir: Path, store: _Store) -> None:
         row_id_list = [
             id_ for id_, _row in sorted(model._bag_id_to_row_.items(), key=lambda kv: kv[1])
         ]
-        row_ids = _lossless_id_array(row_id_list)
-        if row_ids is not None:
-            np.savez_compressed(save_dir / "bag_data.npz", oob=model._bag_oob_, ids=row_ids)
+        packed = _pack_ids(row_id_list)
+        if packed is not None:
+            np.savez_compressed(save_dir / "bag_data.npz", oob=model._bag_oob_, **packed)
             _remove_stems(save_dir, "bag_ids")
         else:
             np.savez_compressed(save_dir / "bag_data.npz", oob=model._bag_oob_)
@@ -785,8 +793,9 @@ def _load_pu(base: Path, store: _Store) -> Any:
         obj.estimator = clone(models[0])
         with np.load(base / "bag_data.npz", allow_pickle=False) as data:
             obj._bag_oob_ = data["oob"]
-            row_ids = data["ids"].tolist() if "ids" in data else store.load(base, "bag_ids")
+            row_ids = _unpack_ids(data) if "ids" in data else store.load(base, "bag_ids")
         obj._bag_id_to_row_ = {id_: i for i, id_ in enumerate(row_ids)}
+        migrate_fitted_state(obj)
     return obj
 
 
@@ -835,6 +844,7 @@ def _load_pipeline(base: Path, store: _Store) -> Any:
     # Artifacts written before nested cross-fitting have neither entry
     obj.nested_from_ = state.get("nested_from")
     obj.fold_chains_ = store.load(base, "fold_chains") if store.exists(base, "fold_chains") else []
+    migrate_pipeline_state(obj)
     return obj
 
 
@@ -857,6 +867,7 @@ def _load_stacking(base: Path, store: _Store) -> Any:
     obj = cls(**state["params"])
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
+    migrate_fitted_state(obj)
     return obj
 
 
@@ -936,9 +947,9 @@ def _encode_for_skops(obj: Any) -> Any:
             return {k: _encode_for_skops(v) for k, v in obj.items()}
         keys = list(obj.keys())
         values = list(obj.values())
-        packed_keys: Any = _lossless_id_array(keys)
-        if packed_keys is None:
-            packed_keys = [_encode_for_skops(k) for k in keys]
+        packed = _pack_ids(keys, name="keys")
+        if packed is None:
+            packed = {"keys": [_encode_for_skops(k) for k in keys]}
         packed_values: Any
         if values and (
             all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in values)
@@ -947,7 +958,7 @@ def _encode_for_skops(obj: Any) -> Any:
             packed_values = np.asarray(values)
         else:
             packed_values = [_encode_for_skops(v) for v in values]
-        return {_DICT_MARKER: {"keys": packed_keys, "values": packed_values}}
+        return {_DICT_MARKER: {**packed, "values": packed_values}}
     if isinstance(obj, list):
         return [_encode_for_skops(v) for v in obj]
     if isinstance(obj, tuple) and type(obj) is tuple:
@@ -962,7 +973,10 @@ def _decode_from_skops(obj: Any) -> Any:
             packed = obj[_DICT_MARKER]
             keys = packed["keys"]
             values = packed["values"]
-            keys = keys.tolist() if isinstance(keys, np.ndarray) else _decode_from_skops(keys)
+            if isinstance(keys, np.ndarray):
+                keys = _unpack_ids(packed, name="keys")
+            else:
+                keys = _decode_from_skops(keys)
             if isinstance(values, np.ndarray):
                 values = values.tolist()
             else:
@@ -976,22 +990,56 @@ def _decode_from_skops(obj: Any) -> Any:
     return obj
 
 
-def _lossless_id_array(ids: list[Any]) -> np.ndarray | None:
-    """Pack IDs into a pickle-free numpy array, or None if that would lose them.
+def _pack_ids(ids: list[Any], *, name: str = "ids") -> dict[str, Any] | None:
+    """Pack routing keys into pickle-free numpy arrays, or None if that would lose them.
 
-    Numeric, boolean and all-string IDs round-trip through ``.tolist()``
-    to equal (and equally hashed) Python values. Anything else — datetimes,
-    tuples, mixed types that numpy would coerce to strings — returns None
-    so the caller can fall back to joblib.
+    Numeric, boolean, string and temporal keys are restored exactly by
+    ``_unpack_ids``. Time-zone-aware datetimes are stored in UTC with an
+    extra ``<name>_utc`` marker. Anything else — tuples, UUIDs, mixed types
+    that numpy would coerce to strings — returns None so the caller can
+    fall back to the artifact's serializer.
     """
+    types = set(map(type, ids))
+    if types and types <= {datetime.datetime, pd.Timestamp}:
+        aware = {v.tzinfo is not None for v in ids}
+        if len(aware) == 1:
+            # Without unit conversion pandas would reject dates outside the ns range
+            unit = "ns" if pd.Timestamp in types else "us"
+            values = [v.replace(tzinfo=None) for v in ids]
+            packed = _temporal_array(values, f"datetime64[{unit}]")
+            if packed is None:
+                return None
+            return {name: packed, **({f"{name}_utc": np.array(True)} if aware == {True} else {})}
+        return None
+    if types and types <= {datetime.timedelta, pd.Timedelta}:
+        unit = "ns" if pd.Timedelta in types else "us"
+        packed = _temporal_array(ids, f"timedelta64[{unit}]")
+        return None if packed is None else {name: packed}
     arr = np.array(ids)
     if arr.ndim != 1:
         return None
     if arr.dtype.kind in "biuf":
-        return arr
+        return {name: arr}
     if arr.dtype.kind == "U" and all(isinstance(id_, str) for id_ in ids):
-        return arr
+        return {name: arr}
     return None
+
+
+def _temporal_array(values: list[Any], dtype: str) -> np.ndarray | None:
+    """Pack Python/pandas temporal values into a numpy array if that is exact."""
+    to_numpy = "to_datetime64" if "datetime" in dtype else "to_timedelta64"
+    arr = np.array(
+        [getattr(v, to_numpy)() if hasattr(v, to_numpy) else v for v in values], dtype=dtype
+    )
+    return arr if id_keys(arr) == values else None
+
+
+def _unpack_ids(packed: Any, *, name: str = "ids") -> list[Any]:
+    """Inverse of ``_pack_ids``; ``packed`` is a dict or an open npz file."""
+    keys = id_keys(packed[name])
+    if f"{name}_utc" in packed:
+        keys = [k.replace(tzinfo=datetime.timezone.utc) for k in keys]
+    return keys
 
 
 def _get_estimator_type(model: Any) -> str:

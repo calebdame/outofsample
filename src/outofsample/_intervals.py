@@ -19,6 +19,7 @@ from sklearn.utils.validation import check_is_fitted
 from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
+from ._routing import id_keys, migrate_fitted_state, route_ids, route_subfolds
 from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
 
 # Minimum scores per (fold, bin) cell before Mondrian falls back to the
@@ -226,6 +227,10 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_regressor_") and self.oos_regressor_.__sklearn_is_fitted__()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        migrate_fitted_state(self)
 
     @property
     def cv_results_(self) -> dict[str, Any]:
@@ -575,7 +580,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             self._subfold_train_pos_.append(fold_train_pos)
 
         # Build ID → (fold, subfold) mapping
-        oos_ids = self.oos_regressor_.get_oos_predictions()["ids"]
+        oos_ids = id_keys(self.oos_regressor_.get_oos_predictions()["ids"])
         self._id_to_subfold_: dict[Any, tuple[int, int]] = {}
         for pos, (fold_i, sub_j) in self._oos_to_subfold_.items():
             self._id_to_subfold_[oos_ids[pos]] = (fold_i, sub_j)
@@ -872,22 +877,14 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 self.general_quantile_,
             )
         if self._conformal_mode_ in ("cross", "hybrid"):
-            id_to_fold = self.oos_regressor_.id_to_fold_
-            margins = np.array(
-                [
-                    self.quantiles_[id_to_fold[id_]]
-                    if id_ in id_to_fold
-                    else self.general_quantile_
-                    for id_ in id_array
-                ]
-            )
+            folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+            # The last entry of the table is the general quantile (fold -1)
+            margins = np.append(self.quantiles_, self.general_quantile_)[folds]
         elif self._conformal_mode_ == "cv_calibrate":
             margins = np.full(len(id_array), self.general_quantile_)
-            for i, id_val in enumerate(id_array):
-                if id_val in self._id_to_subfold_:
-                    fold_i, sub_j = self._id_to_subfold_[id_val]
-                    q, _ = self._fold_quantile_data_[fold_i][sub_j]
-                    margins[i] = q
+            folds, subs = route_subfolds(self._id_to_subfold_, id_array)
+            for i in np.flatnonzero(folds >= 0):
+                margins[i] = self._fold_quantile_data_[folds[i]][subs[i]][0]
         else:
             margins = np.full(len(id_array), self.general_quantile_)
 
@@ -906,16 +903,12 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         Unknown categories (bin -1) use the global quantile; unseen IDs use
         the per-bin general quantile.
         """
-        id_to_fold = self.oos_regressor_.id_to_fold_
-        margins = np.empty(len(id_array))
-        for i, (id_, b) in enumerate(zip(id_array, row_bins, strict=True)):
-            if b < 0:
-                margins[i] = global_q
-            elif id_ in id_to_fold:
-                margins[i] = quantile_table[id_to_fold[id_]][b]
-            else:
-                margins[i] = general_table[b]
-        return margins
+        folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+        # The last row of the table holds the general quantiles (fold -1)
+        table = np.vstack([*quantile_table, general_table])
+        if table.shape[1] == 0:
+            return np.full(len(id_array), global_q)
+        return np.where(row_bins < 0, global_q, table[folds, row_bins])
 
     def _margins_for_alpha(
         self, id_array: np.ndarray, alpha: float, row_bins: np.ndarray | None = None
@@ -976,20 +969,17 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             # cv_calibrate mode: quantile per (fold, sub-fold)
             margins = np.full(len(id_array), general_q)
             quantile_cache: dict[tuple[int, int], float] = {}
-            for i, id_val in enumerate(id_array):
-                if id_val in self._id_to_subfold_:
-                    key = self._id_to_subfold_[id_val]
-                    if key not in quantile_cache:
-                        fold_i, sub_j = key
-                        train_pos = self._subfold_train_pos_[fold_i][sub_j]
-                        quantile_cache[key] = self._conformal_quantile(scores[train_pos], alpha)
-                    margins[i] = quantile_cache[key]
+            folds, subs = route_subfolds(self._id_to_subfold_, id_array)
+            for i in np.flatnonzero(folds >= 0):
+                key = (int(folds[i]), int(subs[i]))
+                if key not in quantile_cache:
+                    train_pos = self._subfold_train_pos_[key[0]][key[1]]
+                    quantile_cache[key] = self._conformal_quantile(scores[train_pos], alpha)
+                margins[i] = quantile_cache[key]
             return margins
 
-        id_to_fold = self.oos_regressor_.id_to_fold_
-        return np.array(
-            [quantiles[id_to_fold[id_]] if id_ in id_to_fold else general_q for id_ in id_array]
-        )
+        folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+        return np.append(quantiles, general_q)[folds]
 
     def _predict_interval_cv_plus(self, X: Any, ids: Any | None, alpha: float) -> np.ndarray:
         """CV+ intervals (Barber et al. 2019).

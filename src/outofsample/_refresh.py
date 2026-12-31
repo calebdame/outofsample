@@ -28,7 +28,13 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
-from ._validation import check_id_kind, extract_ids_and_features, id_kind, slice_fit_params
+from ._routing import id_keys
+from ._validation import (
+    check_id_kind,
+    extract_ids_and_features,
+    slice_fit_params,
+    training_id_kind,
+)
 
 _MIX = np.uint64(0x9E3779B97F4A7C15)
 STRATEGIES = ("append", "assign")
@@ -136,7 +142,7 @@ def group_fold_map(groups: np.ndarray, oos_index: list[np.ndarray]) -> dict[Any,
     """Map each group to its held-out fold; None if a group spans folds."""
     mapping: dict[Any, int] = {}
     for fold, idx in enumerate(oos_index):
-        for g in groups[idx].tolist():
+        for g in id_keys(groups[idx]):
             if mapping.setdefault(g, fold) != fold:
                 return None
     return mapping
@@ -282,13 +288,11 @@ def refresh_impl(
             f"{est.n_features_in_}"
         )
 
-    kind = id_kind(id_array)
-    if kind == "mixed":
-        est._validated_id_kind(id_array)  # raises with an actionable message
+    training_id_kind(id_array, strict=est.strict)  # refuses mixed or missing IDs
     check_id_kind(est._training_id_kind(), id_array, strict=est.strict)
 
-    id_list = id_array.tolist()
-    group_list = groups.tolist() if groups is not None else None
+    id_list = id_keys(id_array)
+    group_list = id_keys(groups) if groups is not None else None
     n_models = len(est.models_)
     row_fold = _assign_folds(est, id_list, group_list, strategy, n_models)
     new_fold = strategy == "append" and bool(np.any(row_fold == n_models))
