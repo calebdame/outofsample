@@ -48,6 +48,7 @@ from ._prior import C_ESTIMATORS, estimate_c, top_region
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
 from ._rows import Rows, fit_rows, look_up, predict_rows, with_group_column
 from ._sklearn import add_new_parameters
+from ._time import TimeFolds
 from ._validation import (
     reset_fitted_state,
     string_feature_names,
@@ -604,6 +605,12 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     # ------------------------------------------------------------------
 
     def _validate_params(self) -> None:
+        if isinstance(self.cv, TimeFolds):
+            raise ValueError(
+                "OOSPUClassifier does not support cv=TimeFolds(...): the labeling propensity is "
+                "estimated once from the scores of all rows, so the scores of earlier rows would "
+                "depend on later labels."
+            )
         check_new_rows(self)
         if self.method not in _METHODS:
             raise ValueError(f"method must be one of {_METHODS}, got {self.method!r}")

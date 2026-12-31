@@ -49,7 +49,8 @@ def suspicious_rows(
     model : fitted outofsample wrapper
         A classifier with ``predict_proba`` (``OOSClassifier``,
         ``OOSCalibratedClassifier``, ``OOSConformalClassifier``,
-        ``OOSStackingClassifier``, ``OOSPipeline``) or a regressor.
+        ``OOSStackingClassifier``, ``OOSPipeline``, ``OOSSearch``,
+        ``OOSRepeated``) or a regressor.
     X : array-like of shape (n_samples, n_features)
         Rows to rank, normally the training data, in the layout ``model``
         was fitted with (ID and group columns included).
@@ -204,9 +205,12 @@ def _routing(model: Any, X: Any, ids: Any | None) -> dict[str, Any]:
 def _is_positive_unlabeled(model: Any) -> bool:
     from ._pu import OOSPUClassifier
 
-    # The final step of an OOSPipeline can be a positive-unlabeled wrapper
-    final = getattr(model, "final_estimator_", None) if hasattr(model, "steps") else None
-    return isinstance(model, OOSPUClassifier) or isinstance(final, OOSPUClassifier)
+    # Pipelines, searches and repeats hold the wrapper in final_estimator_
+    while model is not None:
+        if isinstance(model, OOSPUClassifier):
+            return True
+        model = getattr(model, "final_estimator_", None)
+    return False
 
 
 def _classes(model: Any) -> np.ndarray | None:
