@@ -13,6 +13,7 @@ from ._intervals import OOSConformalRegressor
 from ._persistence import UntrustedTypesError, get_untrusted_types, load_model, save_model
 from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
+from ._search import OOSSearch
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
 from ._time import TimeFolds
 from ._transformer import OOSTransformer
@@ -27,6 +28,7 @@ __all__ = [
     "OOSPUClassifier",
     "OOSPipeline",
     "OOSRegressor",
+    "OOSSearch",
     "OOSStackingClassifier",
     "OOSStackingRegressor",
     "OOSTransformer",
