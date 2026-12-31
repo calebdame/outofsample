@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 from sklearn.exceptions import DataConversionWarning
 
 from ._routing import as_id_array
@@ -119,11 +120,24 @@ def to_dataframe(X: Any) -> pd.DataFrame:
         A pandas DataFrame representation of the input.
 
     Raises:
-        TypeError: If X cannot be converted to a DataFrame.
+        TypeError: If X cannot be converted to a DataFrame, or is sparse.
+        ValueError: If X is one-dimensional.
     """
     if isinstance(X, pd.DataFrame):
         return X
-    if isinstance(X, np.ndarray):
+    if sparse.issparse(X):
+        raise TypeError(
+            "Sparse X is not supported, dense data is required. Use X.toarray(), or "
+            "pd.DataFrame.sparse.from_spmatrix(X) for estimators that accept sparse frames."
+        )
+    if not isinstance(X, (np.ndarray, pd.Series)) and hasattr(X, "__array__"):
+        X = np.asarray(X)
+    if isinstance(X, (np.ndarray, pd.Series)):
+        if X.ndim != 2:
+            raise ValueError(
+                f"Expected a 2D array, got a {X.ndim}D array instead. Reshape your data with "
+                "X.reshape(-1, 1) if it has one feature or X.reshape(1, -1) if it is one row."
+            )
         return pd.DataFrame(X, copy=False)
     try:
         return pd.DataFrame(X)
@@ -212,6 +226,8 @@ def validate_target(y: Any, *, single_output_for: str | None = None) -> np.ndarr
         ValueError: If ``single_output_for`` is given and ``y`` has several
             columns.
     """
+    if y is None:
+        raise ValueError("fit requires y to be passed, but the target y is None")
     y_arr = y.to_numpy() if isinstance(y, (pd.Series, pd.DataFrame)) else np.asarray(y)
     if y_arr.ndim == 2 and y_arr.shape[1] == 1:
         warnings.warn(

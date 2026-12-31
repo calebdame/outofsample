@@ -14,9 +14,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.base import clone
+from sklearn.utils.metaestimators import _BaseComposition, available_if
+from sklearn.utils.validation import check_is_fitted
 
 from ._routing import migrate_pipeline_state
 from ._rows import fit_rows, predict_rows, route_rows, with_group_column
+from ._sklearn import merge_sample_weight
+from ._splits import _FixedSplitter
 
 
 def predict_oos(
@@ -111,7 +115,17 @@ def predict_oos(
     return result
 
 
-class OOSPipeline:
+def _final_step_has(method: str) -> Any:
+    """Check for ``available_if``: does the final step have ``method``?"""
+
+    def check(pipeline: OOSPipeline) -> bool:
+        fitted = getattr(pipeline, "final_estimator_", None)
+        return hasattr(pipeline.steps[-1][1] if fitted is None else fitted, method)
+
+    return check
+
+
+class OOSPipeline(_BaseComposition):
     """Chain OOS transformers with a final OOS estimator.
 
     Shares ``id_col``, ``group_col``, ``cv``, and ``random_state`` across
@@ -222,8 +236,6 @@ class OOSPipeline:
             strict: Shared ``strict`` flag for all steps.
             nested: Nested cross-fitting mode: ``"auto"``, ``True`` or ``False``.
         """
-        if len(steps) < 1:
-            raise ValueError("Pipeline must have at least one step")
         self.steps = steps
         self.id_col = id_col
         self.cv = cv
@@ -235,10 +247,89 @@ class OOSPipeline:
         self.nested = nested
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__dict__.update(state)
+        super().__setstate__(state)
         migrate_pipeline_state(self)
 
-    def fit(self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any):
+    def __sklearn_is_fitted__(self) -> bool:
+        return hasattr(self, "final_estimator_")
+
+    # ------------------------------------------------------------------
+    # scikit-learn API
+    # ------------------------------------------------------------------
+
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        """Parameters of the pipeline and, as ``<step>__<name>``, of its steps.
+
+        Args:
+            deep: Include the steps and their parameters.
+
+        Returns:
+            Parameter names mapped to their values.
+        """
+        return self._get_params("steps", deep=deep)
+
+    def set_params(self, **params: Any) -> OOSPipeline:
+        """Set parameters; ``<step>`` replaces a step, ``<step>__<name>`` sets one of its own.
+
+        Args:
+            **params: Names as returned by ``get_params``.
+
+        Returns:
+            self
+        """
+        self._set_params("steps", **params)
+        return self
+
+    def _check_steps(self) -> None:
+        if len(self.steps) < 1:
+            raise ValueError("Pipeline must have at least one step")
+        self._validate_names([name for name, _est in self.steps])
+
+    @property
+    def _estimator_type(self) -> str | None:  # scikit-learn < 1.6
+        return getattr(self.steps[-1][1], "_estimator_type", None)
+
+    def __sklearn_tags__(self) -> Any:
+        from sklearn.utils import get_tags
+
+        tags = super().__sklearn_tags__()
+        final = get_tags(self.steps[-1][1])
+        tags.estimator_type = final.estimator_type
+        tags.classifier_tags = final.classifier_tags
+        tags.regressor_tags = final.regressor_tags
+        tags.target_tags = final.target_tags
+        tags.input_tags.allow_nan = get_tags(self.steps[0][1]).input_tags.allow_nan
+        return tags
+
+    @property
+    def classes_(self) -> np.ndarray:
+        """Class labels of the final estimator (classification only)."""
+        check_is_fitted(self)
+        return self.final_estimator_.classes_
+
+    def _first_step(self) -> Any:
+        check_is_fitted(self)
+        return self.transformers_[0][1] if self.transformers_ else self.final_estimator_
+
+    @property
+    def n_features_in_(self) -> int:
+        """Number of features seen during ``fit``, without ID and group columns."""
+        return self._first_step().n_features_in_
+
+    @property
+    def feature_names_in_(self) -> np.ndarray:
+        """Names of the features seen during ``fit``, if they were strings."""
+        return self._first_step().feature_names_in_
+
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
+    ):
         """Fit all steps sequentially.
 
         Transformer steps use ``fit_transform`` to produce OOS features.
@@ -249,17 +340,18 @@ class OOSPipeline:
             X: Training data with ID (and optionally group) columns.
             y: Target values.
             ids: Explicit ID array.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to the final estimator's fit.
 
         Returns:
             self
         """
-        from ._calibration import OOSCalibratedClassifier
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         from ._estimators import OOSModel, _OOSBase
-        from ._intervals import OOSConformalRegressor
         from ._transformer import OOSTransformer
         from ._validation import validate_target
 
+        self._check_steps()
         if self.nested not in ("auto", True, False):
             raise ValueError(f"nested must be 'auto', True or False, got {self.nested!r}")
 
@@ -323,17 +415,7 @@ class OOSPipeline:
             fold_features = self._fit_fold_chains(start, y_arr, id_array, splits, nested_from)
 
         # Fit final estimator — detect already-OOS wrappers to avoid double-folding
-        from ._conformal_classifier import OOSConformalClassifier
-        from ._cqr import OOSConformalQuantileRegressor
-
-        oos_wrappers = (
-            OOSCalibratedClassifier,
-            OOSConformalRegressor,
-            OOSConformalQuantileRegressor,
-            OOSConformalClassifier,
-            _OOSBase,
-        )
-        if isinstance(final_est, oos_wrappers):
+        if isinstance(final_est, _OOSBase) or _is_oos_composite(final_est):
             # Configure a clone with the shared fold setup; the step object
             # passed by the caller is left untouched
             self.final_estimator_ = clone(final_est).set_params(
@@ -552,6 +634,7 @@ class OOSPipeline:
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.predict(X_current, ids=ids_current)
 
+    @available_if(_final_step_has("predict_proba"))
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Transform X through all steps and predict probabilities.
 
@@ -565,20 +648,40 @@ class OOSPipeline:
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.predict_proba(X_current, ids=ids_current)
 
-    def score(self, X: Any, y: Any, *, ids: Any | None = None) -> float:
+    @available_if(_final_step_has("decision_function"))
+    def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
+        """Transform X through all steps and call the final ``decision_function``.
+
+        Args:
+            X: Input data.
+            ids: Explicit ID array.
+
+        Returns:
+            Decision values from the final estimator.
+        """
+        X_current, ids_current = self._final_input(X, ids)
+        return self.final_estimator_.decision_function(X_current, ids=ids_current)
+
+    def score(
+        self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any | None = None
+    ) -> float:
         """Transform and score.
 
         Args:
             X: Input data.
             y: True targets/labels.
             ids: Explicit ID array.
+            sample_weight: Sample weights.
 
         Returns:
             Score from the final estimator.
         """
         X_current, ids_current = self._final_input(X, ids)
-        return self.final_estimator_.score(X_current, y, ids=ids_current)
+        return self.final_estimator_.score(
+            X_current, y, ids=ids_current, sample_weight=sample_weight
+        )
 
+    @available_if(_final_step_has("predict_interval"))
     def predict_interval(self, X: Any, *, ids: Any | None = None, **kwargs: Any) -> np.ndarray:
         """Transform X and predict intervals (OOSConformalRegressor final step).
 
@@ -593,16 +696,19 @@ class OOSPipeline:
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.predict_interval(X_current, ids=ids_current, **kwargs)
 
+    @available_if(_final_step_has("coverage"))
     def coverage(self, X: Any, y: Any, *, ids: Any | None = None, **kwargs: Any) -> float:
         """Transform X and compute coverage (conformal final step)."""
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.coverage(X_current, y, ids=ids_current, **kwargs)
 
+    @available_if(_final_step_has("interval_width"))
     def interval_width(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Transform X and compute interval widths (OOSConformalRegressor final step)."""
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.interval_width(X_current, ids=ids_current)
 
+    @available_if(_final_step_has("predict_set"))
     def predict_set(self, X: Any, *, ids: Any | None = None, **kwargs: Any) -> Any:
         """Transform X and predict conformal sets (OOSConformalClassifier final step).
 
@@ -617,6 +723,7 @@ class OOSPipeline:
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.predict_set(X_current, ids=ids_current, **kwargs)
 
+    @available_if(_final_step_has("set_size"))
     def set_size(self, X: Any, *, ids: Any | None = None, **kwargs: Any) -> np.ndarray:
         """Transform X and return prediction-set sizes (OOSConformalClassifier final step)."""
         X_current, ids_current = self._final_input(X, ids)
@@ -673,8 +780,12 @@ def _is_oos_composite(estimator: Any) -> bool:
     from ._conformal_classifier import OOSConformalClassifier
     from ._cqr import OOSConformalQuantileRegressor
     from ._intervals import OOSConformalRegressor
+    from ._pu import OOSPUClassifier
+    from ._stacking import _OOSStackingBase
 
     composites = (
+        OOSPUClassifier,
+        _OOSStackingBase,
         OOSCalibratedClassifier,
         OOSConformalRegressor,
         OOSConformalQuantileRegressor,
@@ -720,31 +831,3 @@ def _requires_target(estimator: Any) -> bool:
         return False
     y_param = params.get("y")
     return y_param is not None and y_param.default is inspect.Parameter.empty
-
-
-class _FixedSplitter:
-    """CV splitter that yields pre-computed (train, test) index arrays.
-
-    Used by OOSPipeline to ensure all steps use identical fold assignments.
-    """
-
-    def __init__(self, splits: list[tuple[np.ndarray, np.ndarray]]) -> None:
-        self.splits = splits
-        # Store expected row count for validation
-        if splits:
-            all_indices = np.concatenate([np.concatenate(s) for s in splits])
-            self._n_samples = int(all_indices.max()) + 1
-        else:
-            self._n_samples = 0
-
-    def split(self, X: Any = None, y: Any = None, groups: Any = None):
-        """Yield pre-computed splits, validating row count if X is provided."""
-        if X is not None and hasattr(X, "__len__") and len(X) != self._n_samples:
-            raise ValueError(
-                f"FixedSplitter expected {self._n_samples} samples but got {len(X)}. "
-                "A pipeline step may have changed the number of rows."
-            )
-        yield from self.splits
-
-    def get_n_splits(self, X: Any = None, y: Any = None, groups: Any = None) -> int:
-        return len(self.splits)

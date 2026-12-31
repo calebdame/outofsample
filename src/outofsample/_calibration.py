@@ -34,6 +34,7 @@ from ._routing import (
     unit_codes,
 )
 from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
+from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import (
     reset_fitted_state,
     validate_target,
@@ -42,7 +43,7 @@ from ._validation import (
 _PLATT_ALIASES = frozenset({"sigmoid", "platt"})
 
 
-class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     """Calibrated out-of-sample classifier.
 
     Wraps an ``OOSClassifier`` and fits probability calibrators on the
@@ -190,7 +191,13 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         refresh_unsupported(self)
 
     def fit(
-        self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
     ) -> OOSCalibratedClassifier:
         """Fit the OOS classifier and calibrate probabilities.
 
@@ -198,11 +205,13 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
             X: Training data, optionally containing the ID column.
             y: Target values.
             ids: Explicit ID array when X does not contain an ID column.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to the underlying estimator's ``fit``.
 
         Returns:
             self
         """
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         self._validate_params()
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)

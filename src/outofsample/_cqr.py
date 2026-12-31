@@ -19,6 +19,8 @@ from sklearn.utils.validation import check_is_fitted
 from ._estimators import OOSRegressor, _OOSBase
 from ._intervals import cross_conformal_quantiles
 from ._rows import fit_rows
+from ._sklearn import WrapperTagsMixin, merge_sample_weight
+from ._splits import _FixedSplitter
 from ._validation import reset_fitted_state, validate_target
 
 
@@ -72,7 +74,9 @@ def _quantile_params(estimator: Any, quantile: float, quantile_param: str | None
     return {prefix + k: v for k, v in params.items()}
 
 
-class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSConformalQuantileRegressor(
+    WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator
+):
     """Conformalized quantile regression with out-of-sample quantile models.
 
     Fits a lower (``alpha/2``) and an upper (``1 - alpha/2``) quantile
@@ -183,6 +187,9 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         self.group_col = group_col
         self.strict = strict
 
+    def _wrapped_estimators(self) -> list[Any]:
+        return [self.estimator, self.lower_estimator, self.upper_estimator]
+
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "upper_regressor_") and self.upper_regressor_.__sklearn_is_fitted__()
 
@@ -239,7 +246,13 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         refresh_unsupported(self)
 
     def fit(
-        self, X: Any, y: Any, *, ids: Any | None = None, **fit_params: Any
+        self,
+        X: Any,
+        y: Any,
+        *,
+        ids: Any | None = None,
+        sample_weight: Any | None = None,
+        **fit_params: Any,
     ) -> OOSConformalQuantileRegressor:
         """Fit both quantile models on shared folds and compute the margins.
 
@@ -247,19 +260,19 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
             X: Training data, optionally containing the ID column.
             y: Target values.
             ids: Explicit ID array when X does not contain an ID column.
+            sample_weight: Sample weights, passed to the underlying ``fit``.
             **fit_params: Passed to both quantile models' ``fit``.
 
         Returns:
             self
         """
+        fit_params = merge_sample_weight(fit_params, sample_weight)
         if isinstance(self.alpha, bool) or not 0 < self.alpha < 1:
             raise ValueError(f"alpha must be in (0, 1), got {self.alpha}")
         reset_fitted_state(self)
         lower_est, upper_est = self._quantile_estimators()
 
         # Resolve the folds once so both quantile models share them exactly
-        from ._convenience import _FixedSplitter
-
         X_features, id_array, groups = fit_rows(self, X, ids)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         temp = _OOSBase(

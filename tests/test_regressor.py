@@ -64,7 +64,7 @@ class TestRegressorDecisionFunction:
         X, y = regression_data
         model = OOSRegressor(LinearRegression(), id_col="id", cv=3, random_state=0)
         model.fit(X, y)
-        with pytest.raises(AttributeError, match="does not implement decision_function"):
+        with pytest.raises(AttributeError, match="has no attribute 'decision_function'"):
             model.decision_function(X)
 
 
