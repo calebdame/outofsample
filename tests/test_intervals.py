@@ -890,6 +890,22 @@ class TestCVPlusTrainingRows:
             coverage.append(model.coverage(X, y))
         assert np.mean(coverage) == pytest.approx(1 - alpha, abs=0.03)
 
+    def test_bound_holds_with_as_many_features_as_rows(self):
+        """The default method covers about 0.66 or less here; README and docstring say so."""
+        coverage = {"quantile": [], "cv_plus": []}
+        for seed in range(8):
+            rng = np.random.RandomState(seed)
+            beta = rng.randn(100)
+            X, X_new = rng.randn(100, 100), rng.randn(400, 100)
+            y, y_new = X @ beta + rng.randn(100), X_new @ beta + rng.randn(400)
+            for method, values in coverage.items():
+                model = OOSConformalRegressor(
+                    LinearRegression(), id_col=None, interval_method=method, random_state=seed
+                ).fit(X, y)
+                values.append(model.coverage(X_new, y_new))
+        assert np.mean(coverage["quantile"]) < 0.77
+        assert np.mean(coverage["cv_plus"]) > 0.8
+
     def test_training_and_new_rows_in_one_call(self):
         X, y = self._data(300, 0)
         kwargs = {"alpha": 0.2, "random_state": 0}
