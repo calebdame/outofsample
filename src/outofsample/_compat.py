@@ -146,6 +146,8 @@ class SHAPWrapper:
         ids_arr = as_id_array(ids)
         check_ids(self._oos, ids_arr)
         # Map each ID to its fold (-1 for unseen)
+        if hasattr(self._oos, "_time_plan_"):
+            raise ValueError("shap_values does not support models with cv=TimeFolds(...)")
         fold_indices = route_ids(self._oos.id_to_fold_, ids_arr)
         unique_folds = np.unique(fold_indices)
 

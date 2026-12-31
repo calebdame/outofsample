@@ -22,7 +22,6 @@ from ._prediction import assemble
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._rows import fit_rows
 from ._sklearn import merge_sample_weight
-from ._splits import list_splits
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -35,18 +34,6 @@ def _dense_2d(out: Any) -> np.ndarray:
     """Transformer output (array, sparse matrix or frame) as a dense 2-D array."""
     out = np.asarray(out.toarray() if sparse.issparse(out) else out)
     return out.reshape(-1, 1) if out.ndim == 1 else out
-
-
-def _in_row_order(n_samples: int, parts: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-    """Assemble the folds; NaN marks rows that a partial splitter never held out."""
-    held_out = np.zeros(n_samples, dtype=bool)
-    for rows, _out in parts:
-        held_out[rows] = True
-    if not held_out.all():
-        missing = np.flatnonzero(~held_out)
-        dtype = float if parts[0][1].dtype.kind in "biuf" else object
-        parts = [*parts, (missing, np.full((len(missing), parts[0][1].shape[1]), np.nan, dtype))]
-    return assemble(n_samples, parts)
 
 
 class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
@@ -157,7 +144,8 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         """
         fit_params = merge_sample_weight(fit_params, sample_weight)
         reset_fitted_state(self)
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        rows = fit_rows(self, X, ids)
+        X_features, id_array, groups = rows
 
         # y is optional for unsupervised transformers
         y_arr = validate_target(y) if y is not None else np.zeros(len(X_features))
@@ -173,17 +161,11 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         if feature_names is not None:
             self.feature_names_in_ = feature_names
 
-        # Determine splitter
-        splitter, split_groups = self._get_splitter(X_features, y_arr, id_array, groups)
-        self.cv_strategy_ = splitter
-
         # X_features is always a DataFrame (extract_ids_and_features converts);
         # slicing it directly preserves feature names and avoids a full copy
         n_samples = len(X_features)
 
-        splits = self._record_splits(
-            list_splits(splitter, X_features, y_arr, split_groups), id_array
-        )
+        splits = self._make_splits(rows, y_arr)
         train_indices = [train for train, _oos in splits]
         oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
@@ -199,6 +181,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
 
         def fit_model(rows: np.ndarray | None) -> Any:
             """Fit on some rows, or on all of them (general transformer)."""
+            rows = self._general_rows() if rows is None else rows
             X_train, target, params = X_features, y_arr, fit_params
             if rows is not None:
                 X_train, target = X_features.iloc[rows], y_arr[rows]
@@ -224,7 +207,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         self.general_model_ = general
         self.models_ = [model for model, _out in folds]
         outputs = [out for _model, out in folds]
-        self._oos_transforms_ = _in_row_order(
+        self._oos_transforms_ = assemble(
             n_samples, list(zip(self.oos_index_, outputs, strict=True))
         )
 
@@ -285,7 +268,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             for model, rows in zip(self.models_, fold_rows, strict=True)
             if len(rows)
         ]
-        self._oos_transforms_ = _in_row_order(len(X_features), parts)
+        self._oos_transforms_ = assemble(len(X_features), parts)
         self.cv_results_ = {"overall": {}, "folds": [{} for _ in fold_rows]}
 
     def fit_transform(

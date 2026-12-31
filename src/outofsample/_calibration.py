@@ -28,6 +28,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
+from ._prediction import drop_unscored, pick_labels
 from ._routing import (
     migrate_fitted_state,
     subfold_splits,
@@ -35,6 +36,7 @@ from ._routing import (
 )
 from ._rows import Rows, predict_rows, record_subfolds, route_rows, route_subfolds
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
+from ._time import UNSCORED, TimeFolds
 from ._validation import (
     reset_fitted_state,
     validate_target,
@@ -103,6 +105,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         ... )
         >>> model.fit(X, y)
     """
+
+    _supports_time_folds = True
 
     def __init__(
         self,
@@ -235,6 +239,11 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         )
         self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
 
+        timed = isinstance(self.cv, TimeFolds)
+        if timed:
+            # The first fold has no earlier out-of-sample scores to calibrate with
+            self.oos_classifier_._time_plan_["first_scored"] = 1
+
         # Copy sklearn attributes
         self.classes_ = self.oos_classifier_.classes_
         self.n_features_in_ = self.oos_classifier_.n_features_in_
@@ -267,15 +276,10 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         oos_ids = rows.ids[all_oos_indices]
         oos_groups = None if rows.groups is None else rows.groups[all_oos_indices]
 
+        oos_units = unit_codes(oos_ids, oos_groups)
+
         # 3. Dispatch to calibration strategy
         if isinstance(self.calibration_cv, int):
-            self._fit_cv_calibrate(
-                oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_ids, oos_groups
-            )
-        elif self.calibration_cv == "cross":
-            self._fit_cross_calibrate(oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary)
-        elif self.calibration_cv == "hybrid":
-            self._fit_cross_calibrate(oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary)
             self._fit_cv_calibrate(
                 oos_probs,
                 oos_y,
@@ -283,8 +287,24 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 oos_fold_indices,
                 n_folds,
                 is_binary,
-                oos_ids,
-                oos_groups,
+                (oos_ids, oos_groups, oos_units),
+            )
+        elif self.calibration_cv == "cross":
+            self._fit_cross_calibrate(
+                oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_units
+            )
+        elif self.calibration_cv == "hybrid":
+            self._fit_cross_calibrate(
+                oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_units
+            )
+            self._fit_cv_calibrate(
+                oos_probs,
+                oos_y,
+                oos_w,
+                oos_fold_indices,
+                n_folds,
+                is_binary,
+                (oos_ids, oos_groups, oos_units),
                 cv_cal=self.hybrid_cv_cal,
             )
             self._calibration_mode_ = "hybrid"
@@ -310,6 +330,11 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             )
         if is_int and int(cal_cv) < 2:
             raise ValueError(f"calibration_cv int must be >= 2, got {cal_cv}")
+        if isinstance(self.cv, TimeFolds) and cal_cv != "cross":
+            raise ValueError(
+                "cv=TimeFolds(...) needs calibration_cv='cross': sub-folds would calibrate a "
+                "row with later rows of its block."
+            )
         hyb = self.hybrid_cv_cal
         if isinstance(hyb, bool) or not isinstance(hyb, int) or hyb < 2:
             raise ValueError(f"hybrid_cv_cal must be an int >= 2, got {hyb!r}")
@@ -326,6 +351,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
+        oos_units: np.ndarray,
     ) -> None:
         """Cross-calibration: calibrator i trained on all folds except i.
 
@@ -336,10 +362,24 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
+            oos_units: Unit (linked IDs and groups) of each OOS prediction.
         """
-        self.calibrators_ = []
+        self.calibrators_: list[Any] = []
         for fold_i in range(n_folds):
-            mask = oos_fold_indices != fold_i
+            if isinstance(self.cv, TimeFolds):
+                # Earlier folds only, without the IDs and groups of this fold
+                if fold_i == 0:
+                    self.calibrators_.append(None)
+                    continue
+                own = oos_units[oos_fold_indices == fold_i]
+                mask = (oos_fold_indices < fold_i) & ~np.isin(oos_units, own)
+                if not mask.any():
+                    raise ValueError(
+                        f"Time fold {fold_i} cannot be calibrated: every earlier score belongs "
+                        "to an ID or group that is in the fold as well."
+                    )
+            else:
+                mask = oos_fold_indices != fold_i
             calibrator = self._fit_calibrator(
                 oos_probs[mask], oos_y[mask], _take(oos_w, mask), is_binary
             )
@@ -354,8 +394,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
-        oos_ids: np.ndarray,
-        oos_groups: np.ndarray | None,
+        oos_keys: tuple[np.ndarray, np.ndarray | None, np.ndarray],
         cv_cal: int | None = None,
     ) -> None:
         """CV-calibrate: sub-fold calibration within each OOS fold.
@@ -372,8 +411,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
-            oos_ids: ID of each OOS prediction.
-            oos_groups: Group of each OOS prediction, or None.
+            oos_keys: ID, group and unit (linked IDs and groups) of each OOS
+                prediction; the groups are None without ``group_col``.
             cv_cal: Number of sub-folds. If None, uses ``self.calibration_cv``.
         """
         if cv_cal is None:
@@ -384,11 +423,11 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         # For each fold, build sub-fold calibrators
         # Store: per fold, a list of (calibrator, sub_fold_mask) pairs
         self._fold_cal_data_: list[list[tuple[Any, np.ndarray]]] = []
+        oos_ids, oos_groups, oos_units = oos_keys
         # Number fold * cv_cal + sub_fold of every OOS sample
         codes = oos_fold_indices * cv_cal
 
         rng = np.random.RandomState(self.random_state)
-        oos_units = unit_codes(oos_ids, oos_groups)
 
         for fold_i in range(n_folds):
             fold_mask = oos_fold_indices == fold_i
@@ -482,6 +521,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
 
         for fold in np.unique(fold_indices):
             mask = fold_indices == fold
+            if fold == UNSCORED:
+                calibrated[mask] = np.nan
+                continue
             if fold == -1 or fold >= len(self.calibrators_):
                 cal = self.general_calibrator_
             else:
@@ -538,7 +580,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             Class labels of shape ``(n_samples,)``.
         """
         probs = self.predict_proba(X, ids=ids)
-        return self.classes_[np.argmax(probs, axis=1)]
+        return pick_labels(self.classes_, probs)
 
     def predict_proba_interval(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Venn-ABERS probability intervals [p0, p1] for the positive class.
@@ -581,6 +623,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         upper = np.empty(len(raw_probs))
         for fold in np.unique(fold_indices):
             mask = fold_indices == fold
+            if fold == UNSCORED:
+                lower[mask] = upper[mask] = np.nan
+                continue
             if fold == -1 or fold >= len(self.calibrators_):
                 cal = self.general_calibrator_
             else:
@@ -604,8 +649,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         """
         from sklearn.metrics import accuracy_score
 
-        preds = self.predict(X, ids=ids)
-        return accuracy_score(y, preds, sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return accuracy_score(y_scored, preds, sample_weight=weight)
 
     # ------------------------------------------------------------------
     # Calibrator fitting and application

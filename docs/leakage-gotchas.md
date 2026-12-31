@@ -91,10 +91,11 @@ model peek at the future. The opposite mistake is also common: a forward-chainin
 splitter such as `TimeSeriesSplit` never holds the earliest rows out, so they
 have no out-of-sample prediction at all.
 
-**With outofsample:** use `group_col` for a time bucket (e.g. month) to keep
-periods intact. Custom splitters are accepted, but under `strict=True` a
-splitter that never holds some rows out raises, because those rows would be
-scored in-sample by the general model.
+**With outofsample:** pass `cv=TimeFolds("date")`. Every row is scored by a
+model trained on earlier rows only. The first block has no earlier data; its
+scores are missing (NaN) and reported, never in-sample. Other forward splitters
+such as `TimeSeriesSplit` raise under `strict=True`, because the rows they never
+hold out would be scored in-sample by the general model.
 
 ### 6. Tuning and evaluating on the same folds
 

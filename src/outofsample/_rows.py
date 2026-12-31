@@ -12,12 +12,15 @@ from (``_id_source_``) and prediction calls refuse positions that cannot match.
 from __future__ import annotations
 
 import warnings
-from typing import Any, NamedTuple
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from ._routing import as_id_array, id_keys, route_ids
+from ._time import TimeFolds, plan_folds, route_by_time
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -28,12 +31,18 @@ from ._validation import (
 )
 
 
-class Rows(NamedTuple):
-    """Input split into its parts."""
+@dataclass(frozen=True)
+class Rows:
+    """Input split into its parts; unpacks to ``(features, ids, groups)``."""
 
     features: pd.DataFrame
     ids: np.ndarray
     groups: np.ndarray | None
+    #: Time column of ``cv=TimeFolds(...)``
+    times: Any = None
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter((self.features, self.ids, self.groups))
 
 
 def _has_index_ids(X: Any) -> bool:
@@ -55,7 +64,13 @@ def _split(X: Any, est: Any, ids: Any | None, *, use_index: bool) -> Rows:
         ids = as_id_array(X.index.to_numpy()) if use_index else np.arange(len(X))
     features, id_array, _ = extract_ids_and_features(X, est.id_col, ids=ids)
     features, groups = split_groups(X, features, getattr(est, "group_col", None))
-    return Rows(features, id_array, groups)
+    times = None
+    cv = getattr(est, "cv", None)
+    if isinstance(cv, TimeFolds) and isinstance(X, pd.DataFrame) and cv.time_col in X.columns:
+        times = X[cv.time_col].array
+        if cv.time_col in features.columns:
+            features = features.drop(columns=[cv.time_col])
+    return Rows(features, id_array, groups, times)
 
 
 def _equals_positions(ids: np.ndarray) -> bool:
@@ -83,6 +98,11 @@ def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
     use_index = _has_index_ids(X)
     X = to_dataframe(X)
     rows = _split(X, est, ids, use_index=use_index)
+    if isinstance(getattr(est, "cv", None), TimeFolds):
+        if not getattr(est, "_supports_time_folds", False):
+            raise ValueError(f"{type(est).__name__} does not support cv=TimeFolds(...)")
+        if rows.times is None:
+            raise ValueError(f"time_col {est.cv.time_col!r} not found in X")
     if rows.features.shape[1] == 0:
         raise ValueError(
             f"X has 0 feature(s) (shape={rows.features.shape}) while a minimum of 1 is "
@@ -240,15 +260,46 @@ def look_up(rows: Rows, by_id: dict[Any, int], by_group: dict[Any, int] | None) 
 
 
 def route_rows(est: Any, rows: Rows) -> np.ndarray:
-    """Fold that held each row (or its group) out in training, ``-1`` if none did."""
-    return look_up(rows, est.id_to_fold_, getattr(est, "group_to_fold_", None))
+    """Fold that held each row (or its group) out in training.
+
+    ``-1`` stands for the general model and ``-2`` for rows without a score
+    (``cv=TimeFolds(...)`` only).
+    """
+    plan = getattr(est, "_time_plan_", None)
+    if plan is None:
+        return look_up(rows, est.id_to_fold_, getattr(est, "group_to_fold_", None))
+    if plan["latest_fold"] is None:
+        known = look_up(rows, est.id_to_fold_, None)
+    else:
+        known = look_up(rows, plan["unit_of_id"], plan.get("unit_of_group"))
+    return route_by_time(plan, known, rows.times, strict=getattr(est, "strict", True))
+
+
+def plan_time_folds(est: Any, rows: Rows) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Splits of ``est.cv``, a ``TimeFolds``; stores the routing plan on ``est``."""
+    splits, est._time_plan_ = plan_folds(est.cv, rows.times, rows.ids, rows.groups)
+    return splits
+
+
+def with_general(per_fold: Any, general: Any) -> np.ndarray:
+    """Table with one entry per fold that fold numbers from ``route_rows`` index.
+
+    The last entry (-1) belongs to the general model and the one before it
+    (-2) is NaN, for rows without a score.
+    """
+    per_fold = np.asarray(per_fold, dtype=float)
+    general = np.asarray(general, dtype=float)[None]
+    return np.concatenate([per_fold, np.full_like(general, np.nan), general])
 
 
 def with_group_column(est: Any, features: pd.DataFrame, rows: Rows) -> pd.DataFrame:
-    """Features plus the group column, as input for an inner wrapper."""
-    if rows.groups is None:
-        return features
-    return features.assign(**{str(est.group_col): rows.groups})
+    """Features plus the group and time columns, as input for an inner wrapper."""
+    extra = {}
+    if rows.groups is not None:
+        extra[est.group_col] = rows.groups
+    if rows.times is not None:
+        extra[est.cv.time_col] = rows.times
+    return features.assign(**extra) if extra else features
 
 
 def record_subfolds(

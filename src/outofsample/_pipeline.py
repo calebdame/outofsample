@@ -111,6 +111,8 @@ class OOSPipeline(_BaseComposition):
         >>> predictions = pipe.predict(X)
     """
 
+    _supports_time_folds = True
+
     def __init__(
         self,
         steps: list[tuple[str, Any]],

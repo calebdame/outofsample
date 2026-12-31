@@ -151,7 +151,7 @@ _AUTO_TRUSTED_PREFIX = "outofsample."
 # Files and directories save_model writes into an artifact directory
 _ARTIFACT_NAME = re.compile(
     r"metadata\.json|bag_data\.npz|(id_map|group_map)\.npz"
-    r"|(id_map|group_map|cv|random_state|scoring|fold_\d+|general_model|state|bags|bag_ids|fold_chains)"
+    r"|(id_map|group_map|cv|random_state|scoring|time_plan|fold_\d+|general_model|state|bags|bag_ids|fold_chains)"
     r"\.(joblib|skops)"
     r"|inner|inner_upper|propensity|final|step_\d+|residual_predictor(_upper|_lower)?"
 )
@@ -592,6 +592,9 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
         else:
             store.dump(dict(group_map), save_dir, "group_map")
 
+    if hasattr(model, "_time_plan_"):
+        store.dump(model._time_plan_, save_dir, "time_plan")
+
     # Custom CV splitter
     if not isinstance(model.cv, numbers.Integral):
         store.dump(model.cv, save_dir, "cv")
@@ -688,6 +691,9 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     if meta.get("id_source"):
         obj._id_source_ = meta["id_source"]
     migrate_fitted_state(obj)
+
+    if store.exists(base, "time_plan"):
+        obj._time_plan_ = store.load(base, "time_plan")
 
     # Fold models
     n_folds = meta.get("n_folds", 0)

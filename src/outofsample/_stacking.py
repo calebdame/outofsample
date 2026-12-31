@@ -35,12 +35,13 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._parallel import run_tasks
-from ._prediction import align_proba, assemble, routing_stats
+from ._prediction import align_proba, assemble, dispatch_predict, drop_unscored, routing_stats
 from ._refresh import group_fold_map
-from ._routing import id_keys, migrate_fitted_state, split_units
-from ._rows import fit_rows, predict_rows, route_rows
+from ._routing import id_keys, migrate_fitted_state, split_units, unit_codes
+from ._rows import fit_rows, plan_time_folds, predict_rows, route_rows
 from ._sklearn import WrapperTagsMixin, if_final_estimator_has
-from ._splits import _FixedSplitter, list_splits
+from ._splits import _FixedSplitter
+from ._time import UNSCORED, TimeFolds
 from ._validation import (
     reset_fitted_state,
     validate_target,
@@ -51,6 +52,8 @@ _STACK_METHODS = ("auto", "predict_proba", "decision_function", "predict")
 
 class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
     """Shared implementation of the OOS stacking estimators."""
+
+    _supports_time_folds = True
 
     def __init__(
         self,
@@ -159,7 +162,8 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
 
         reset_fitted_state(self)
         self._check_params()
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        rows = fit_rows(self, X, ids)
+        X_features, id_array, groups = rows
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         if len(X_features) != len(y_arr):
             raise ValueError(
@@ -182,26 +186,35 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
                 raise ValueError("y must contain at least two classes, got one class")
 
         # One fold assignment shared by every base estimator and the meta-model
-        temp = _OOSBase(
-            estimator=final,
-            cv=self.cv,
-            random_state=self.random_state,
-            stratified=self.stratified,
-            group_col=self.group_col,
-            strict=self.strict,
-        )
-        splitter, split_groups = temp._get_splitter(X_features, y_arr, id_array, groups)
-        splits = list_splits(splitter, X_features, y_arr, split_groups)
-        self.cv_strategy_ = _FixedSplitter(splits)
         n_samples = len(X_features)
-        fold_of_row = self._fold_assignment(splits, n_samples, id_array, groups)
+        timed = isinstance(self.cv, TimeFolds)
+        if timed:
+            splits = plan_time_folds(self, rows)
+            self.cv_strategy_ = self.cv
+            fold_of_row = np.full(n_samples, UNSCORED)
+            for k, (_train, test) in enumerate(splits):
+                fold_of_row[test] = k
+        else:
+            temp = _OOSBase(
+                estimator=final,
+                cv=self.cv,
+                random_state=self.random_state,
+                stratified=self.stratified,
+                group_col=self.group_col,
+                strict=self.strict,
+            )
+            splits = temp._make_splits(rows, y_arr)
+            self.cv_strategy_ = _FixedSplitter(splits)
+            fold_of_row = self._fold_assignment(splits, n_samples, id_array, groups)
         n_folds = len(splits)
-        if self.nested and n_folds < 3:
+        if timed and n_folds < 2:
+            raise ValueError("Stacking needs at least 2 time folds")
+        if self.nested and n_folds < 3 and not timed:
             raise ValueError(
                 "Nested stacking needs at least 3 folds (the inner fits for outer fold k "
                 f"exclude two folds); got {n_folds}."
             )
-        if not self.nested:
+        if not self.nested and not timed:
             message = (
                 "nested=False trains each fold's meta-model on base predictions made by "
                 "models that saw that fold's targets (second-order leakage), so the "
@@ -212,6 +225,28 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             warnings.warn(message, UserWarning, stacklevel=2)
 
         fold_rows = [np.flatnonzero(fold_of_row == k) for k in range(n_folds)]
+        if timed:
+            train_rows = [train for train, _test in splits]
+            general_rows = self._time_plan_.get("general_rows")
+            # Rows for the meta-models: base predictions of earlier folds, which
+            # were made without the fold itself. The first fold has none
+            self._time_plan_["first_scored"] = 1
+            units = unit_codes(id_array, groups)
+            meta_rows: list[Any] = [None]
+            for k in range(1, n_folds):
+                earlier = (fold_of_row >= 0) & (fold_of_row < k)
+                meta_rows.append(np.flatnonzero(earlier & ~np.isin(units, units[fold_rows[k]])))
+                if len(meta_rows[k]) == 0:
+                    raise ValueError(
+                        f"The meta-model of time fold {k} has no training rows: every earlier "
+                        "row belongs to an ID or group that is in the fold as well."
+                    )
+            general_meta_rows = np.flatnonzero(fold_of_row >= 0)
+        else:
+            train_rows = [np.flatnonzero(fold_of_row != k) for k in range(n_folds)]
+            general_rows = None
+            meta_rows = train_rows
+            general_meta_rows = np.arange(n_samples)
         self.id_to_fold_ = dict(zip(id_keys(id_array), fold_of_row.tolist(), strict=True))
         self.group_to_fold_ = None if groups is None else group_fold_map(groups, fold_rows)
         self.named_estimators_ = {}
@@ -219,19 +254,18 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         self.base_models_ = []
         self.base_general_models_ = []
 
-        def fit_base(est: Any, excluded: set[int] | None) -> Any:
-            """Base model fitted on the rows outside the ``excluded`` folds."""
+        def fit_base(est: Any, train: np.ndarray | None) -> Any:
+            """Base model fitted on the ``train`` rows, or on all of them."""
             model = clone(est)
-            if excluded is None:
+            if train is None:
                 model.fit(X_features, y_arr)
             else:
-                train = np.flatnonzero(~np.isin(fold_of_row, list(excluded)))
                 model.fit(X_features.iloc[train], y_arr[train])
             return model
 
         def fit_and_score(est: Any, method: str, k: int) -> tuple[Any, np.ndarray]:
             """Base model without fold ``k``, and its output for fold ``k``."""
-            model = fit_base(est, {k})
+            model = fit_base(est, train_rows[k])
             return model, self._base_output(model, method, X_features.iloc[fold_rows[k]])
 
         # Outer level: base fold models (fit without fold k) and general models
@@ -241,15 +275,15 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             self.stack_methods_.append(method)
             general, *folds = run_tasks(
                 [
-                    partial(fit_base, est, None),
+                    partial(fit_base, est, general_rows),
                     *(partial(fit_and_score, est, method, k) for k in range(n_folds)),
                 ],
                 self.n_jobs,
             )
             fold_models = [model for model, _out in folds]
-            z = np.empty((n_samples, folds[0][1].shape[1]), dtype=float)
-            for rows, (_model, out) in zip(fold_rows, folds, strict=True):
-                z[rows] = out
+            z = np.full((n_samples, folds[0][1].shape[1]), np.nan)
+            for held_out, (_model, out) in zip(fold_rows, folds, strict=True):
+                z[held_out] = out
             self.base_models_.append(fold_models)
             self.base_general_models_.append(general)
             self.named_estimators_[name] = general
@@ -257,17 +291,18 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         Z_outer = np.hstack(Z_outer_parts)
 
         # Meta level: fold-k meta-model trained on rows outside fold k
-        Z_inner = self._inner_meta_features(X_features, y_arr, fold_rows) if self.nested else None
+        Z_inner = None
+        if self.nested and not timed:
+            Z_inner = self._inner_meta_features(X_features, y_arr, fold_rows)
 
         def fit_meta(k: int | None) -> Any:
             """Meta-model without fold ``k``, or the general one."""
+            rows = general_meta_rows if k is None else meta_rows[k]
+            if rows is None:
+                return None
+            Z_train = Z_outer[rows] if k is None or Z_inner is None else Z_inner[k]
             model = clone(final)
-            if k is None:
-                model.fit(self._meta_input(Z_outer, X_features), y_arr)
-            else:
-                train = np.flatnonzero(fold_of_row != k)
-                Z_train = Z_outer[train] if Z_inner is None else Z_inner[k]
-                model.fit(self._meta_input(Z_train, X_features.iloc[train]), y_arr[train])
+            model.fit(self._meta_input(Z_train, X_features.iloc[rows]), y_arr[rows])
             return model
 
         self.final_estimator_, *self.meta_models_ = run_tasks(
@@ -400,12 +435,15 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         n_samples = len(y_arr)
         pred_parts = []
         probs: np.ndarray | None = None
-        fold_indices = np.empty(n_samples, dtype=int)
+        fold_indices = np.full(n_samples, UNSCORED)
         resolved = resolve_scoring(self.scoring, self._is_clf, strict=self.strict)
         classes = getattr(self, "classes_", None)
-        per_fold = []
+        per_fold: list[dict[str, float]] = []
         for k, rows in enumerate(fold_rows):
             meta = self.meta_models_[k]
+            if meta is None:  # first time fold
+                per_fold.append({})
+                continue
             meta_X = self._meta_input(Z_outer[rows], X_features.iloc[rows])
             p = np.asarray(meta.predict(meta_X))
             pred_parts.append((rows, p))
@@ -413,7 +451,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             if self._is_clf and hasattr(meta, "predict_proba"):
                 fold_prob = align_proba(meta.predict_proba(meta_X), meta.classes_, self.classes_)
                 if probs is None:
-                    probs = np.empty((n_samples, len(self.classes_)))
+                    probs = np.full((n_samples, len(self.classes_)), np.nan)
                 probs[rows] = fold_prob
             fold_indices[rows] = k
             per_fold.append(
@@ -422,7 +460,16 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
                 )
             )
         preds = assemble(n_samples, pred_parts)
-        overall = compute_fold_metrics(y_arr, preds, probs, self._is_clf, resolved, classes=classes)
+        scored = np.flatnonzero(fold_indices >= 0)
+        y_scored, preds_scored, _w = drop_unscored(preds, y_arr, None)
+        overall = compute_fold_metrics(
+            y_scored,
+            preds_scored,
+            None if probs is None else probs[scored],
+            self._is_clf,
+            resolved,
+            classes=classes,
+        )
         self.cv_results_ = {"overall": overall, "folds": per_fold}
         self._oos_ids_ = id_array
         self._oos_preds_ = preds
@@ -433,35 +480,18 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
     # Predict
     # ------------------------------------------------------------------
 
-    def _prepare(self, X: Any, ids: Any | None) -> tuple[pd.DataFrame, np.ndarray]:
+    def _route(self, X: Any, ids: Any | None, method: str | None) -> np.ndarray:
+        """Send each row through its fold path (or the general path).
+
+        Returns the output of the meta-model's ``method``, or the
+        meta-features if ``method`` is None.
+        """
         check_is_fitted(self)
         rows = predict_rows(self, X, ids)
-        fold_indices = route_rows(self, rows)
-        self.last_routing_ = routing_stats(fold_indices, len(self.meta_models_))
-        return rows.features, fold_indices
-
-    def _routed_meta_inputs(self, X: Any, ids: Any | None):
-        """Yield ``(rows, meta_model, meta_X)`` per fold path (``-1`` = general path)."""
-        X_features, fold_indices = self._prepare(X, ids)
-        for fold in np.unique(fold_indices):
-            rows = np.flatnonzero(fold_indices == fold)
-            X_slice = X_features.iloc[rows]
-            parts = []
-            for b, method_b in enumerate(self.stack_methods_):
-                base = self.base_general_models_[b] if fold == -1 else self.base_models_[b][fold]
-                parts.append(self._base_output(base, method_b, X_slice))
-            meta = self.final_estimator_ if fold == -1 else self.meta_models_[fold]
-            yield rows, len(fold_indices), meta, self._meta_input(np.hstack(parts), X_slice)
-
-    def _route(self, X: Any, ids: Any | None, method: str) -> np.ndarray:
-        """Route each row through its fold path (or the general path) and call ``method``."""
-        parts = []
-        for rows, _n_rows, meta, meta_X in self._routed_meta_inputs(X, ids):
-            out = np.asarray(getattr(meta, method)(meta_X))
-            if method == "predict_proba":
-                out = align_proba(out, meta.classes_, self.classes_)
-            parts.append((rows, out))
-        return assemble(sum(len(rows) for rows, _out in parts), parts)
+        folds = route_rows(self, rows)
+        self.last_routing_ = routing_stats(folds, len(self.meta_models_))
+        paths = [_Path(self, k, method) for k in range(len(self.meta_models_))]
+        return dispatch_predict(paths, _Path(self, -1, method), rows.features, folds, "run")
 
     def transform(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Return the meta-features each row is scored with (routed like ``predict``).
@@ -474,13 +504,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             Meta-feature matrix (base predictions, plus the original
             features when ``passthrough=True``).
         """
-        result: np.ndarray | None = None
-        for rows, n_rows, _meta, meta_X in self._routed_meta_inputs(X, ids):
-            if result is None:
-                result = np.empty((n_rows, meta_X.shape[1]))
-            result[rows] = meta_X
-        assert result is not None
-        return result
+        return self._route(X, ids, None)
 
     def fit_transform(self, X: Any, y: Any, *, ids: Any | None = None) -> np.ndarray:
         """Fit and return the out-of-sample meta-features of the training rows.
@@ -528,6 +552,32 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         if self._oos_probs_ is not None:
             result["probabilities"] = self._oos_probs_
         return result
+
+
+class _Path:
+    """Base models and meta-model of one fold (-1: the general ones)."""
+
+    def __init__(self, stack: _OOSStackingBase, fold: int, method: str | None) -> None:
+        self.stack, self.fold, self.method = stack, fold, method
+
+    def run(self, X: pd.DataFrame) -> np.ndarray:
+        """Meta-features of the rows, or the meta-model's output for them."""
+        stack, fold = self.stack, self.fold
+        general = fold == -1
+        parts = [
+            stack._base_output(
+                stack.base_general_models_[b] if general else stack.base_models_[b][fold], method, X
+            )
+            for b, method in enumerate(stack.stack_methods_)
+        ]
+        meta_X = stack._meta_input(np.hstack(parts), X)
+        if self.method is None:
+            return meta_X
+        meta = stack.final_estimator_ if general else stack.meta_models_[fold]
+        out = np.asarray(getattr(meta, self.method)(meta_X))
+        if self.method == "predict_proba":
+            return align_proba(out, meta.classes_, stack.classes_)
+        return out
 
 
 class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
@@ -612,7 +662,8 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
         """Mean accuracy of the routed predictions."""
         from sklearn.metrics import accuracy_score
 
-        return accuracy_score(y, self.predict(X, ids=ids), sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return accuracy_score(y_scored, preds, sample_weight=weight)
 
 
 class OOSStackingRegressor(RegressorMixin, _OOSStackingBase):
@@ -656,4 +707,5 @@ class OOSStackingRegressor(RegressorMixin, _OOSStackingBase):
         """R^2 of the routed predictions."""
         from sklearn.metrics import r2_score
 
-        return r2_score(y, self.predict(X, ids=ids), sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return r2_score(y_scored, preds, sample_weight=weight)

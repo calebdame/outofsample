@@ -20,13 +20,15 @@ from ._binning import assign_bins, occupied_cuts
 from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
+from ._prediction import drop_unscored
 from ._routing import (
     migrate_fitted_state,
     subfold_splits,
     unit_codes,
 )
-from ._rows import Rows, predict_rows, record_subfolds, route_rows, route_subfolds
+from ._rows import Rows, predict_rows, record_subfolds, route_rows, route_subfolds, with_general
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
+from ._time import TimeFolds
 from ._validation import (
     extract_ids_and_features,
     reset_fitted_state,
@@ -85,8 +87,18 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     return float(np.partition(scores, k - 1)[k - 1])
 
 
+def calibration_rows(fold_indices: np.ndarray, fold: int, *, forward: bool) -> np.ndarray:
+    """Mask of the scores fold ``fold`` may use: other folds, or only earlier ones."""
+    return fold_indices < fold if forward else fold_indices != fold
+
+
 def cross_conformal_quantiles(
-    scores: np.ndarray, fold_indices: np.ndarray, n_folds: int, alpha: float
+    scores: np.ndarray,
+    fold_indices: np.ndarray,
+    n_folds: int,
+    alpha: float,
+    *,
+    forward: bool = False,
 ) -> tuple[np.ndarray, float]:
     """Cross-conformal quantiles: fold ``i`` uses the scores of all other folds.
 
@@ -95,6 +107,8 @@ def cross_conformal_quantiles(
         fold_indices: Fold that held out each row.
         n_folds: Number of folds.
         alpha: Miscoverage rate in (0, 1).
+        forward: Use the scores of earlier folds only (time folds). The first
+            fold then has no quantile (infinity).
 
     Returns:
         ``(per_fold, general)``: an array with one quantile per fold (for
@@ -102,9 +116,19 @@ def cross_conformal_quantiles(
         (for unseen IDs).
     """
     per_fold = np.array(
-        [conformal_quantile(scores[fold_indices != i], alpha) for i in range(n_folds)]
+        [
+            conformal_quantile(scores[calibration_rows(fold_indices, i, forward=forward)], alpha)
+            for i in range(n_folds)
+        ]
     )
     return per_fold, conformal_quantile(scores, alpha)
+
+
+def interval_coverage(y: np.ndarray, intervals: np.ndarray) -> float:
+    """Share of targets inside their interval, among the rows that have one."""
+    lower, upper = intervals.T
+    scored = ~np.isnan(lower)
+    return float(np.mean(((y >= lower) & (y <= upper))[scored]))
 
 
 def default_normalize_estimator(n_samples: int, random_state: Any) -> Any:
@@ -214,6 +238,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         >>> intervals = model.predict_interval(X)  # (n, 2): [lower, upper]
         >>> point = model.predict(X)
     """
+
+    _supports_time_folds = True
 
     def __init__(
         self,
@@ -398,6 +424,16 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 raise ValueError("mondrian requires conformal_cv='cross'")
             if self.interval_method == "cv_plus":
                 raise ValueError("mondrian cannot be combined with interval_method='cv_plus'")
+        if self._forward():
+            refused = {
+                "conformal_cv other than 'cross'": self.conformal_cv != "cross",
+                "interval_method='cv_plus'": self.interval_method == "cv_plus",
+                "normalize=True": self.normalize,
+                "mondrian='difficulty'": self.mondrian == "difficulty",
+            }
+            if any(refused.values()):
+                names = ", ".join(name for name, used in refused.items() if used)
+                raise ValueError(f"cv=TimeFolds(...) does not support {names}")
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)
         cv_param = self.cv
@@ -439,6 +475,10 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             n_jobs=self.n_jobs,
         )
         self.oos_regressor_.fit(X_inner, y_arr, ids=ids, **fit_params)
+
+        if self._forward():
+            # The first fold has no earlier residuals
+            self.oos_regressor_._time_plan_["first_scored"] = 1
 
         # Copy sklearn attributes
         self.n_features_in_ = self.oos_regressor_.n_features_in_
@@ -531,11 +571,15 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
 
         return self
 
+    def _forward(self) -> bool:
+        """True if calibration sets may only hold earlier rows."""
+        return isinstance(self.cv, TimeFolds)
+
     def _warn_if_unbounded(self) -> None:
         """Warn when some calibration set is too small for a finite margin."""
         values = [self.general_quantile_]
         if self._conformal_mode_ in ("cross", "hybrid"):
-            values.extend(self.quantiles_)
+            values.extend(self.quantiles_[int(self._forward()) :])
         else:
             values.extend(q for fold in self._fold_quantile_data_ for q, _pos in fold)
         if not np.all(np.isfinite(values)):
@@ -627,7 +671,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         """
         self.quantiles_ = []
         for fold_i in range(n_folds):
-            mask = fold_indices != fold_i
+            mask = calibration_rows(fold_indices, fold_i, forward=self._forward())
             q = self._conformal_quantile(abs_residuals[mask])
             self.quantiles_.append(q)
         self._conformal_mode_ = "cross"
@@ -866,7 +910,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         per_fold = []
         for f in range(n_folds):
             row = np.empty(n_bins)
-            not_fold = fold_indices != f
+            not_fold = calibration_rows(fold_indices, f, forward=self._forward())
             for b in range(n_bins):
                 cell = scores[not_fold & (self._row_bins_ == b)]
                 if len(cell) < _MIN_MONDRIAN_BIN:
@@ -997,7 +1041,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         if self._conformal_mode_ in ("cross", "hybrid"):
             folds = route_rows(self.oos_regressor_, rows)
             # The last entry of the table is the general quantile (fold -1)
-            margins = np.append(self.quantiles_, self.general_quantile_)[folds]
+            margins = with_general(self.quantiles_, self.general_quantile_)[folds]
         elif self._conformal_mode_ == "cv_calibrate":
             margins = np.full(len(rows.ids), self.general_quantile_)
             folds, subs = route_subfolds(self, rows)
@@ -1022,7 +1066,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         the per-bin general quantile.
         """
         # Last row: general table (unseen IDs); last column: global quantile
-        table = np.vstack([*quantile_table, general_table])
+        table = with_general(quantile_table, general_table)
         table = np.column_stack([table, np.full(len(table), global_q)])
         return table[route_rows(self.oos_regressor_, rows), row_bins]
 
@@ -1061,7 +1105,10 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
 
         if self._conformal_mode_ == "cross":
             quantiles = [
-                self._conformal_quantile(scores[fold_indices != i], alpha) for i in range(n_folds)
+                self._conformal_quantile(
+                    scores[calibration_rows(fold_indices, i, forward=self._forward())], alpha
+                )
+                for i in range(n_folds)
             ]
         elif self._conformal_mode_ == "hybrid":
             n_cv_repeats = max(1, round(self.hybrid_cv_weight))
@@ -1095,7 +1142,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             return margins
 
         folds = route_rows(self.oos_regressor_, rows)
-        return np.append(quantiles, general_q)[folds]
+        return with_general(quantiles, general_q)[folds]
 
     def _cv_plus_interval(self, fold_preds: np.ndarray, alpha: float) -> np.ndarray:
         """CV+ intervals (Barber et al. 2019).
@@ -1170,8 +1217,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         """
         from sklearn.metrics import r2_score
 
-        preds = self.predict(X, ids=ids)
-        return r2_score(y, preds, sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return r2_score(y_scored, preds, sample_weight=weight)
 
     def coverage(
         self, X: Any, y: Any, *, ids: Any | None = None, alpha: float | None = None
@@ -1190,8 +1237,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         check_is_fitted(self)
         intervals = self.predict_interval(X, ids=ids, alpha=alpha)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
-        in_interval = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
-        return float(np.mean(in_interval))
+        return interval_coverage(y_arr, intervals)
 
     def interval_width(
         self, X: Any, *, ids: Any | None = None, alpha: float | None = None

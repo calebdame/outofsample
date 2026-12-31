@@ -72,6 +72,31 @@ OOSPipeline(
 )
 ```
 
+## Folds in Time Order
+
+Random folds let a model learn from the future of the rows it scores. If the data changes over time, the out-of-sample scores are then too good. `TimeFolds` scores every row with a model trained on earlier rows only:
+
+```python
+from outofsample import OOSRegressor, TimeFolds
+
+model = OOSRegressor(
+    GradientBoostingRegressor(), id_col="id",
+    cv=TimeFolds("date", n_splits=5, gap="7D"),  # window="365D" for a rolling window
+)
+model.fit(X, y)
+model.predict(X)           # NaN for the first block, which has no earlier data
+model.cv_results_          # metrics of the rows that have a score
+model.predict(X_new)       # rows after the training period: general model
+```
+
+- The time column is split into `n_splits + 1` blocks of about the same size. Rows with equal times stay together. The column is not a feature.
+- Rows without a score are counted as `n_unscored` in `routing_report` and `last_routing_`, and `predict` warns about them. They never get an in-sample score.
+- `gap` leaves out the rows just before a block, for targets that are known only some time later.
+- New rows from the training period are scored by the model of their block, so `X` needs the time column. Without it, `predict` raises under `strict=True`.
+- With `group_col` or repeated IDs, the model for a block is trained without the past of the groups in that block. If every group appears in every block, no rows are left and `fit` says so. Then decide which question you ask: leave `group_col` out to score known customers at a later time.
+
+`TimeFolds` works in every wrapper except `OOSPUClassifier`, and in `OOSPipeline`. Calibrators, conformal margins and meta-models use earlier folds only, so for those wrappers the first two blocks have no score. Conformal coverage is not guaranteed when the data drifts, because it relies on past errors being like future ones. Not available with `TimeFolds`: integer or hybrid `calibration_cv` and `conformal_cv`, `interval_method="cv_plus"`, `normalize=True`, `mondrian="difficulty"` and `refresh`.
+
 ## Probability Calibration
 
 Cross-calibrated probability estimates. Both the base model and calibrator are fully out-of-sample:
@@ -399,6 +424,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
 | `OOSPipeline` | Chain preprocessing steps with an estimator or wrapper, all fitted inside each fold |
 | `SHAPWrapper` | SHAP explainability adapter |
+| `TimeFolds` | Folds in time order, passed as `cv` |
 
 ### Functions
 
@@ -418,7 +444,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 |---|---|---|---|
 | `estimator` | estimator | required | Any sklearn-compatible estimator |
 | `id_col` | str, int, None | `"id"` | Row identifier column. `None`: the index of a DataFrame if it is unique, else row positions |
-| `cv` | int, splitter or list | `5` | Number of folds, a scikit-learn splitter, or a list of `(train_idx, test_idx)` pairs |
+| `cv` | int, splitter or list | `5` | Number of folds, a scikit-learn splitter, a list of `(train_idx, test_idx)` pairs, or `TimeFolds` |
 | `random_state` | int or None | `None` | Seed for splitting |
 | `stratified` | bool | `True` | Stratified folds for classifiers |
 | `group_col` | str or None | `None` | Group column for panel data. Keep it in `X` at predict time, so that new rows of known groups are matched to their fold |

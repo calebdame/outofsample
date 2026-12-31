@@ -29,7 +29,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._parallel import run_tasks
-from ._prediction import align_output, dispatch_predict, routing_stats
+from ._prediction import align_output, dispatch_predict, drop_unscored, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import (
     has_duplicate_ids,
@@ -38,9 +38,10 @@ from ._routing import (
     migrate_fitted_state,
     split_units,
 )
-from ._rows import fit_rows, predict_rows, route_rows
+from ._rows import Rows, fit_rows, plan_time_folds, predict_rows, route_rows
 from ._sklearn import WrapperTagsMixin, if_estimator_has, merge_sample_weight
 from ._splits import check_cv, list_splits
+from ._time import UNSCORED, TimeFolds
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -95,6 +96,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
     never saw it during training. A general model trained on all data
     handles unseen IDs.
     """
+
+    _supports_time_folds = True
 
     def __init__(
         self,
@@ -254,7 +257,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         """
         reset_fitted_state(self)
         # Separate features, IDs and groups
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        rows = fit_rows(self, X, ids)
+        X_features, id_array, groups = rows
         y_arr = validate_target(y)
 
         if len(X_features) != len(y_arr):
@@ -267,10 +271,6 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         feature_names = string_feature_names(X_features)
         if feature_names is not None:
             self.feature_names_in_ = feature_names
-
-        # Determine splitter
-        splitter, split_groups = self._get_splitter(X_features, y_arr, id_array, groups)
-        self.cv_strategy_ = splitter
 
         # Determine task type
         is_clf = is_classifier(self.estimator)
@@ -288,9 +288,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         # slicing it directly preserves feature names and avoids a full copy
         n_samples = len(X_features)
 
-        splits = self._record_splits(
-            list_splits(splitter, X_features, y_arr, split_groups), id_array
-        )
+        splits = self._make_splits(rows, y_arr)
         train_indices = [train for train, _oos in splits]
         oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
@@ -318,6 +316,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         def fit_model(rows: np.ndarray | None) -> Any:
             """Fit on some rows, or on all of them (general model)."""
+            rows = self._general_rows() if rows is None else rows
             model = clone(self.estimator)
             if rows is None:
                 model.fit(X_features, y_arr, **fit_params)
@@ -377,17 +376,28 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         return self
 
-    def _record_splits(
-        self, splits: list[tuple[np.ndarray, np.ndarray]], id_array: np.ndarray
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Store which IDs every fold trains on and holds out."""
-        self.id_to_fold_ = {}
+    def _make_splits(self, rows: Rows, y_arr: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Create the folds and store which IDs each one trains on and holds out."""
+        if isinstance(self.cv, TimeFolds):
+            self.cv_strategy_ = self.cv
+            splits = plan_time_folds(self, rows)
+            # IDs that no fold holds out are known, but have no score
+            self.id_to_fold_ = dict.fromkeys(id_keys(rows.ids), UNSCORED)
+        else:
+            splitter, groups = self._get_splitter(rows.features, y_arr, rows.ids, rows.groups)
+            self.cv_strategy_ = splitter
+            splits = list_splits(splitter, rows.features, y_arr, groups)
+            self.id_to_fold_ = {}
         self.oos_index_ = [oos_idx for _train, oos_idx in splits]
-        self.oos_ids_ = [id_array[oos_idx] for _train, oos_idx in splits]
-        self.train_ids_ = [id_array[train_idx] for train_idx, _oos in splits]
+        self.oos_ids_ = [rows.ids[oos_idx] for _train, oos_idx in splits]
+        self.train_ids_ = [rows.ids[train_idx] for train_idx, _oos in splits]
         for fold, oos_ids in enumerate(self.oos_ids_):
             self.id_to_fold_.update(dict.fromkeys(id_keys(oos_ids), fold))
         return splits
+
+    def _general_rows(self) -> np.ndarray | None:
+        """Training rows of the general model; None for all of them."""
+        return getattr(self, "_time_plan_", {}).get("general_rows")
 
     def _check_oos_integrity(
         self,
@@ -420,6 +430,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             True if no issue was found (always the case under ``strict=True``,
             which raises instead).
         """
+        if isinstance(self.cv, TimeFolds):
+            return True  # made to keep IDs and groups apart, and rows without a score
         if isinstance(self.cv, numbers.Integral) and len(self.id_to_fold_) == n_samples:
             return True
         clean = True
@@ -430,7 +442,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             self._integrity_issue(
                 f"{n_samples - n_held_out} of {n_samples} training rows are never held "
                 "out by the CV splitter. predict() routes their IDs to the general "
-                "model, which was trained on them, so those predictions are in-sample."
+                "model, which was trained on them, so those predictions are in-sample. "
+                "For folds in time order use cv=TimeFolds(time_col)."
             )
 
         ids_by_fold: dict[int, list[Any]] = {}
@@ -704,7 +717,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         index of a DataFrame when it is unique, else row positions (see
         "ID matching" in the README).
     cv : int or CV splitter, default=5
-        Number of folds or a scikit-learn splitter instance.
+        Number of folds, a scikit-learn splitter instance, a list of splits,
+        or ``TimeFolds`` for folds in time order.
     random_state : int or None, default=None
         Seed for the internal fold splitter.
     stratified : bool, default=True
@@ -831,8 +845,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         """Return mean accuracy on the given data using fold-aware predictions."""
         from sklearn.metrics import accuracy_score
 
-        preds = self.predict(X, ids=ids)
-        return accuracy_score(y, preds, sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return accuracy_score(y_scored, preds, sample_weight=weight)
 
 
 class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
@@ -852,7 +866,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         index of a DataFrame when it is unique, else row positions (see
         "ID matching" in the README).
     cv : int or CV splitter, default=5
-        Number of folds or a scikit-learn splitter instance.
+        Number of folds, a scikit-learn splitter instance, a list of splits,
+        or ``TimeFolds`` for folds in time order.
     random_state : int or None, default=None
         Seed for the internal fold splitter.
     stratified : bool, default=True
@@ -957,8 +972,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         """Return R^2 score on the given data using fold-aware predictions."""
         from sklearn.metrics import r2_score
 
-        preds = self.predict(X, ids=ids)
-        return r2_score(y, preds, sample_weight=sample_weight)
+        y_scored, preds, weight = drop_unscored(self.predict(X, ids=ids), y, sample_weight)
+        return r2_score(y_scored, preds, sample_weight=weight)
 
 
 def OOSModel(estimator: Any, **kwargs: Any) -> OOSClassifier | OOSRegressor:

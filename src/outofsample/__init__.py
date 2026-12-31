@@ -14,6 +14,7 @@ from ._persistence import UntrustedTypesError, get_untrusted_types, load_model, 
 from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
+from ._time import TimeFolds
 from ._transformer import OOSTransformer
 
 __all__ = [
@@ -30,6 +31,7 @@ __all__ = [
     "OOSStackingRegressor",
     "OOSTransformer",
     "SHAPWrapper",
+    "TimeFolds",
     "UntrustedTypesError",
     "classifier_two_sample_test",
     "drift_report",
