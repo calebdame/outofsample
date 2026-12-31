@@ -422,6 +422,7 @@ def _save_any(model: Any, save_dir: Path, store: _Store) -> None:
     from ._intervals import OOSConformalRegressor
     from ._pipeline import OOSPipeline
     from ._pu import OOSPUClassifier
+    from ._search import OOSSearch
     from ._stacking import _OOSStackingBase
 
     if isinstance(model, (OOSConformalQuantileRegressor, OOSConformalClassifier)):
@@ -448,6 +449,10 @@ def _save_any(model: Any, save_dir: Path, store: _Store) -> None:
         if not hasattr(model, "final_estimator_"):
             raise ValueError("Cannot save an unfitted model")
         _save_pipeline(model, save_dir, store)
+    elif isinstance(model, OOSSearch):
+        if not hasattr(model, "final_estimator_"):
+            raise ValueError("Cannot save an unfitted model")
+        _save_search(model, save_dir, store)
     elif isinstance(model, _OOSStackingBase):
         if not model.__sklearn_is_fitted__():
             raise ValueError("Cannot save an unfitted model")
@@ -479,6 +484,7 @@ def _load_any(base: Path, store: _Store) -> Any:
         "OOSConformalClassifier": _load_conformal_classifier,
         "OOSPUClassifier": _load_pu,
         "OOSPipeline": _load_pipeline,
+        "OOSSearch": _load_search,
         "OOSStackingClassifier": _load_stacking,
         "OOSStackingRegressor": _load_stacking,
     }
@@ -935,6 +941,36 @@ def _load_pipeline(base: Path, store: _Store) -> Any:
     obj.nested_from_ = state.get("nested_from")
     obj.fold_chains_ = store.load(base, "fold_chains") if store.exists(base, "fold_chains") else []
     migrate_pipeline_state(obj)
+    return obj
+
+
+_SEARCH_ATTRS = (
+    "_id_kind_",
+    "_id_source_",
+    "best_params_",
+    "fold_params_",
+    "honest_score_",
+    "honest_scores_",
+    "optimistic_score_",
+)
+
+
+def _save_search(model: Any, save_dir: Path, store: _Store) -> None:
+    _write_wrapper_meta(save_dir, "OOSSearch", store)
+    params = model.get_params(deep=False)
+    params["estimator"] = clone(params["estimator"])
+    store.dump({"params": params, "attrs": _collect_attrs(model, _SEARCH_ATTRS)}, save_dir, "state")
+    _save_any(model.final_estimator_, save_dir / "final", store)
+
+
+def _load_search(base: Path, store: _Store) -> Any:
+    from ._search import OOSSearch
+
+    state = store.load(base, "state")
+    obj = OOSSearch(**state["params"])
+    for k, v in state["attrs"].items():
+        setattr(obj, k, v)
+    obj.final_estimator_ = _load_any(base / "final", store)
     return obj
 
 

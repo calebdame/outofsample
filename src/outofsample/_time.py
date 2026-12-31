@@ -86,6 +86,13 @@ class TimeFolds:
         )
         return f"TimeFolds({self.time_col!r}, {self.n_splits}{extra})"
 
+    def with_numeric_durations(self, column: Any, n_splits: int) -> TimeFolds:
+        """The same rule for times that ``read_times`` has converted to numbers."""
+        _times, kind = read_times(column)
+        gap = None if self.gap is None else _duration(self.gap, kind, "gap")
+        window = None if self.window is None else _duration(self.window, kind, "window")
+        return TimeFolds(self.time_col, n_splits, gap=gap, window=window)
+
     def get_n_splits(self, X: Any = None, y: Any = None, groups: Any = None) -> int:
         """Number of folds."""
         return self.n_splits

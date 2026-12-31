@@ -68,7 +68,8 @@ def split_groups_message(n_split: int) -> str:
 
 
 def _last_step(model: Any) -> Any:
-    """The model itself, or the last step of a scikit-learn pipeline."""
+    """The model itself, the one a search has chosen, or the last step of a pipeline."""
+    model = getattr(model, "best_estimator_", model)  # OOSSearch, GridSearchCV
     return model[-1] if isinstance(model, Pipeline) else model
 
 

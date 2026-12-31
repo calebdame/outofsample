@@ -97,6 +97,29 @@ model.predict(X_new)       # rows after the training period: general model
 
 `TimeFolds` works in every wrapper except `OOSPUClassifier`, and in `OOSPipeline`. Calibrators, conformal margins and meta-models use earlier folds only, so for those wrappers the first two blocks have no score. Conformal coverage is not guaranteed when the data drifts, because it relies on past errors being like future ones. Not available with `TimeFolds`: integer or hybrid `calibration_cv` and `conformal_cv`, `interval_method="cv_plus"`, `normalize=True`, `mondrian="difficulty"` and `refresh`.
 
+## Hyperparameter Search
+
+The cross-validated score of the best parameters is too good, because they were chosen on the same folds. `OOSSearch` runs the search inside every fold, on that fold's training rows only:
+
+```python
+from outofsample import OOSSearch
+
+search = OOSSearch(
+    RandomForestClassifier(),
+    {"max_depth": [3, 6, None], "min_samples_leaf": [1, 10]},  # grid; n_iter=20 for random search
+    scoring="roc_auc", id_col="id", cv=5, inner_cv=5,
+)
+search.fit(X, y)
+search.predict_proba(X)      # every row scored by a model that was tuned and fitted without it
+search.honest_score_         # what to expect on new data
+search.optimistic_score_     # the usual best cross-validated score, for comparison
+search.summary()             # chosen parameters and scores per fold
+```
+
+New rows use a general model tuned on all rows. Repeated IDs and groups stay together in the inner folds, and with `TimeFolds` the inner folds are in time order too. The estimator can also be an `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalClassifier` or `OOSPipeline` (names like `clf__max_depth`), and `OOSSearch` can be the last step of an `OOSPipeline`; the other steps are then refitted in the inner folds.
+
+The honest score is that of the whole procedure "search, then fit". If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
+
 ## Probability Calibration
 
 Cross-calibrated probability estimates. Both the base model and calibrator are fully out-of-sample:
@@ -444,6 +467,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
 | `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
+| `OOSSearch` | Grid or random search inside every fold, with an honest score |
 | `OOSPipeline` | Chain preprocessing steps with an estimator or wrapper, all fitted inside each fold |
 | `SHAPWrapper` | SHAP explainability adapter |
 | `TimeFolds` | Folds in time order, passed as `cv` |

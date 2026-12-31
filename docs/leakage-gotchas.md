@@ -103,9 +103,8 @@ Selecting hyperparameters, features, or a calibration method by their
 cross-validated score and then reporting that same score overstates
 performance: the selection itself was fitted to those folds.
 
-**With outofsample:** wrap a search object (`GridSearchCV`, ...) as the
-estimator so tuning happens inside each fold model, or keep a final untouched
-holdout. Built-in selections are cross-validated
+**With outofsample:** use `OOSSearch`, which tunes inside each fold and reports
+the honest score next to the usual one, or keep a final untouched holdout. Built-in selections are cross-validated
 (`calibration_method="auto"` picks the method by cross-validated Brier score,
 not in-sample).
 

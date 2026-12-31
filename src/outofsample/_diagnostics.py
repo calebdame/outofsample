@@ -241,8 +241,7 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
         ValueError: Under ``strict=True``, if the IDs cannot match the
             training IDs' type (the same check prediction applies).
     """
-    if not hasattr(model, "steps"):  # OOSPipeline is not a BaseEstimator
-        check_is_fitted(model)
+    check_is_fitted(model)
     owner, n_folds = _router(model)
     # Pipelines and PU models hand their inner models explicit IDs
     source = model if hasattr(model, "_id_source_") else owner
