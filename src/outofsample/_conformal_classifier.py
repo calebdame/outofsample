@@ -15,10 +15,13 @@ from typing import Any
 
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin
+from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
 from ._intervals import cross_conformal_quantiles
+from ._refresh import stable_uniforms
+from ._rows import predict_rows
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import reset_fitted_state, validate_target
 
@@ -28,7 +31,7 @@ _METHODS = ("lac", "aps", "raps")
 def class_scores(
     probs: np.ndarray,
     method: str,
-    u: np.ndarray | None = None,
+    u: np.ndarray | float = 0.0,
     *,
     lam: float = 0.0,
     k_reg: int = 1,
@@ -40,8 +43,8 @@ def class_scores(
         method: ``"lac"`` (``1 - p_y``), ``"aps"`` (probability mass of the
             labels ranked above ``y`` plus ``u * p_y``) or ``"raps"`` (APS
             plus ``lam * max(0, rank(y) - k_reg)``).
-        u: Per-row uniform draws for the randomized scores, or None for the
-            non-randomized versions (``u = 1``).
+        u: Share of its own probability in a label's score: one uniform draw
+            per row for the randomized scores, 0 for the others.
         lam: RAPS penalty weight.
         k_reg: RAPS rank from which the penalty applies (1-based).
 
@@ -57,7 +60,7 @@ def class_scores(
     order = np.argsort(-probs, axis=1, kind="stable")
     sorted_p = np.take_along_axis(probs, order, axis=1)
     above = np.cumsum(sorted_p, axis=1) - sorted_p  # mass strictly ranked above
-    weight = np.ones((n, 1)) if u is None else np.asarray(u, dtype=float).reshape(-1, 1)
+    weight = np.broadcast_to(np.asarray(u, dtype=float), n)[:, None]
     sorted_scores = above + weight * sorted_p
     if method == "raps":
         ranks = np.arange(1, n_classes + 1)
@@ -97,8 +100,10 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         lam: RAPS penalty per rank beyond ``k_reg``.
         k_reg: RAPS: number of top-ranked labels that are not penalized.
         randomized: Randomize APS/RAPS scores (``u ~ U(0, 1)`` per row) for
-            exact rather than conservative coverage. Draws are seeded by
-            ``random_state``.
+            exact rather than conservative coverage. The draw of a row depends
+            on ``random_state`` and its ID only. Without randomization the
+            score of a label is the mass ranked above it, so a set is the
+            smallest group of top labels that reaches the threshold.
         allow_empty: If False (default), an empty set is replaced by the
             most probable label (only increases coverage).
         mondrian: ``None`` for marginal coverage, or ``"class"`` for
@@ -205,13 +210,19 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         if self.randomized and self.method == "lac":
             raise ValueError("randomized applies to method='aps' or 'raps' only")
 
-    def _uniforms(self, n: int, stream: int) -> np.ndarray | None:
-        """Seeded per-row uniform draws (None when not randomized)."""
-        if not self.randomized:
-            return None
-        return np.random.default_rng([stream, self.random_state or 0]).uniform(size=n)
+    def _own_mass_share(self, X: Any, ids: Any | None) -> np.ndarray | float:
+        """Share of its own probability in each label's APS/RAPS score, per row.
 
-    def _scores(self, probs: np.ndarray, u: np.ndarray | None) -> np.ndarray:
+        Random draws depend on the ID, so a row gets the same draw whether it
+        is scored alone or in a batch.
+        """
+        if not self.randomized:
+            # Models saved by 1.1.0 have calibration scores with the full mass
+            return getattr(self, "_own_mass_", 1.0)
+        rows = predict_rows(self.oos_classifier_, X, ids, check=False)
+        return stable_uniforms(rows.ids, getattr(self, "_draw_seed_", self.random_state or 0))
+
+    def _scores(self, probs: np.ndarray, u: np.ndarray | float) -> np.ndarray:
         return class_scores(probs, self.method, u, lam=self.lam, k_reg=int(self.k_reg))
 
     def refresh(self, X: Any, y: Any = None, **kwargs: Any) -> None:
@@ -276,7 +287,10 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         oos_index = np.concatenate(self.oos_classifier_.oos_index_)
         label_idx = np.searchsorted(self.classes_, y_arr[oos_index])
         probs = oos["probabilities"]
-        all_scores = self._scores(probs, self._uniforms(len(probs), stream=0))
+        self._own_mass_ = 0.0
+        self._draw_seed_ = int(check_random_state(self.random_state).randint(2**31 - 1))
+        share = np.broadcast_to(self._own_mass_share(X, ids), len(y_arr))
+        all_scores = self._scores(probs, share[oos_index])
         self.conformal_scores_ = all_scores[np.arange(len(probs)), label_idx]
         self._score_labels_ = label_idx
         self._score_fold_indices_ = oos["fold_indices"]
@@ -339,7 +353,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         if alpha is not None and (isinstance(alpha, bool) or not 0 < alpha < 1):
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
         probs = self.oos_classifier_.predict_proba(X, ids=ids)
-        scores = self._scores(probs, self._uniforms(len(probs), stream=1))
+        scores = self._scores(probs, self._own_mass_share(X, ids))
 
         if alpha is None or alpha == self.alpha:
             per_fold, general = self.quantiles_, self.general_quantile_

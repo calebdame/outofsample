@@ -116,6 +116,21 @@ def _canonical_key(value: Any) -> str:
     return f"o:{type(value).__name__}:{value!r}"
 
 
+def stable_uniforms(ids: Any, seed: int) -> np.ndarray:
+    """One uniform draw in [0, 1) per ID, the same in every call and process.
+
+    Args:
+        ids: 1-D array of IDs.
+        seed: Non-negative integer below ``2**63``.
+
+    Returns:
+        Array of draws, equal for equal IDs.
+    """
+    keys = np.array([_canonical_key(key) for key in id_keys(ids)], dtype=object)
+    hashes = pd.util.hash_array(keys, hash_key=f"{seed:016x}", categorize=False)
+    return (hashes >> np.uint64(11)) * 2.0**-53
+
+
 def stable_fold(value: Any, n_folds: int) -> int:
     """Deterministic fold for a new ID or group.
 

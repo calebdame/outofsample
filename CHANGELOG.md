@@ -23,6 +23,7 @@
 - Mondrian intervals give every value of a numeric column with at most `mondrian_bins` distinct values (0/1, bool, small counts) its own bin, and missing values too. The two largest values shared a bin (coverage 1.0 and 0.8 at a 0.9 target for a 0/1 column), and one missing value removed all bins. `conditional_coverage` had the same bins, which hid the problem
 - `drift_report` finds shifts of columns dominated by one value. A constant that changed from 0 to 7 had a PSI of 0
 - Predicted string labels are no longer cut to the longest label the first fold model knows (after a `refresh` with a longer new class)
+- Randomized APS and RAPS draw one number per ID instead of one per position in the batch. Rows scored one at a time all got the same draw, which broke the coverage (0.80 instead of 0.90 for one seed). `random_state=None` picks a random seed and `RandomState` objects work
 
 ### Changed
 
@@ -42,6 +43,7 @@
   - Sparse output is passed on to the next step and not converted to a dense array. Use `OneHotEncoder(sparse_output=False)` in front of an estimator that needs dense input
   - `mondrian` names a column of `X`, not a column of the transformed data
   - Pipelines saved by 1.1.0 still load and predict as before, but cannot be saved again
+- `OOSConformalClassifier` scores a label with the probability ranked above it, without its own probability, when `randomized=False` (APS and RAPS). Coverage stays guaranteed and the sets get much smaller for confident models: a label with probability 1 used to have the worst possible score, so random forests got sets of nearly all classes
 
 ## 1.1.0 (2026-12-04)
 

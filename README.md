@@ -171,8 +171,8 @@ model.coverage(X, y, alpha=0.05)          # any alpha at predict time, no refit
 
 | Parameter | Description |
 |---|---|
-| `method` | `"aps"` (adaptive prediction sets), `"raps"` (APS + rank penalty `lam * max(0, rank - k_reg)`, trims large sets), `"lac"` (`1 - p_y`, smallest average sets) |
-| `randomized` | Randomized APS/RAPS scores for exact rather than conservative coverage (seeded by `random_state`) |
+| `method` | `"aps"` (adaptive prediction sets: the smallest group of top labels whose mass reaches the threshold), `"raps"` (APS + rank penalty `lam * max(0, rank - k_reg)`, trims large sets), `"lac"` (`1 - p_y`, smallest average sets) |
+| `randomized` | Randomized APS/RAPS scores for exact rather than conservative coverage. The draw of a row depends on `random_state` and its ID, so scoring rows alone or in a batch gives the same sets |
 | `mondrian` | `"class"` for class-conditional coverage: every true class is covered at `1 - alpha` |
 | `allow_empty` | `False` (default) replaces an empty set with the most probable label |
 
