@@ -616,6 +616,33 @@ OOSThresholdClassifier(clf, scoring={"tp": 50, "fp": -5, "fn": -100})
 
 A cutoff that is chosen and scored on the same scores looks better than it is (`optimistic_score_`). `best_score_` is measured with cutoffs chosen without the fold they are applied to, and the interval scores each resampled cutoff only on rows it was not chosen on. A constraint holds on the training scores; on new data it holds on average, not for sure: with a minimum recall of 0.8, the recall on new data was 0.81 on average and below 0.8 in 26 to 42% of the test runs. [docs/best-cutoff.md](docs/best-cutoff.md) has the measurements behind the defaults, the comparison with scikit-learn and the limits.
 
+## Model Report
+
+`model_report` puts the honest picture of a fitted model in one place. It computes nothing new: every number is the one that `cv_results_`, the model's own methods, scikit-learn or `suspicious_rows` return.
+
+```python
+from outofsample import model_report
+
+report = model_report(model, X, y, segments="region")   # X, y: the training rows
+print(report)
+# Model report: OOSClassifier(RandomForestClassifier), 600 rows
+# Out-of-sample accuracy: 0.7833 (folds from 0.7333 to 0.8167, standard deviation 0.031). Training 1, gap +0.22
+# ...
+report.scores        # DataFrame; report.to_dict() gives plain data
+```
+
+| Part | Content | Source |
+|---|---|---|
+| `scores` | Per metric: out-of-sample score, mean, standard deviation, minimum and maximum over the folds, training score, gap | `cv_results_`; the same metric function for the model for new rows on its training rows |
+| `calibration` | Calibration curve and Brier score per class (classifiers) | `sklearn.calibration.calibration_curve`, `brier_score_loss` on the out-of-sample probabilities |
+| `intervals` | Coverage and mean width or set size (interval and set models) | `coverage`, `interval_width`, `set_size` |
+| `segments` | `n` and the scores per segment (`segments=` a column of `X` or one label per row) | the metric function of `scores` on the out-of-sample predictions |
+| `suspicious`, `n_flagged` | The most suspicious rows | `suspicious_rows(model, X, y, scale=False)` |
+| `leaks` | A leak check result you pass, `leaks=leak_check(...)` | shown as given |
+| `routing`, `warnings`, `not_applicable` | Where the rows were scored, what to know before trusting the numbers, and why a part is missing | `routing_report`, warnings of the calls above |
+
+The gap is the training score minus the out-of-sample score. All built-in metric names count upwards (`neg_log_loss`, `neg_mean_squared_error`), so a positive gap always means that the training score looks better than the model is; for a metric function of your own the direction is not known and `greater_is_better` is empty. The standard deviation over the folds shows how much the score moves between folds. It is not a confidence interval, because the folds share training rows. The function raises when the model knows none of the rows and warns when it does not know all of them: on rows the model was trained on under other IDs, the report would look honest and not be. Rows without an out-of-sample score (first block of `TimeFolds`) are left out of every part. For an `OOSThresholdClassifier` the scores are those of the classifier inside, at its usual cutoff; the cutoff's own value is `best_score_`. Models without a single model for new rows (`new_rows="average"`) get no training score, and wrappers that are not built on one scored model (stacking, PU, quantile regression, `OOSRepeated`) get the parts that apply; `not_applicable` says which parts are missing and why.
+
 ## API Reference
 
 ### Classes
@@ -649,6 +676,7 @@ A cutoff that is chosen and scored on the same scores looks better than it is (`
 | `leak_check(estimator, X, y)` | Look for target leakage: findings with severity, evidence and advice |
 | `routing_report(model, X)` | Share of rows routed to fold models vs the general model |
 | `suspicious_rows(model, X, y)` | Rows ranked by disagreement between label and out-of-sample prediction |
+| `model_report(model, X, y)` | Scores with fold spread, gap to training, calibration, intervals, segments and suspicious rows in one object |
 
 ### Common Parameters
 
