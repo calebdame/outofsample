@@ -34,12 +34,10 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, routing_stats
-from ._routing import id_keys, migrate_fitted_state, route_ids, split_units
+from ._routing import id_keys, migrate_fitted_state, split_units
+from ._rows import fit_rows, predict_rows, route_rows
 from ._validation import (
-    check_id_kind,
-    extract_ids_and_features,
     reset_fitted_state,
-    training_id_kind,
     validate_target,
 )
 
@@ -147,20 +145,12 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
 
         reset_fitted_state(self)
         self._check_params()
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        X_features, id_array, groups = fit_rows(self, X, ids)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
         if len(X_features) != len(y_arr):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
-
-        groups = None
-        if self.group_col is not None:
-            if self.group_col not in X_features.columns:
-                raise ValueError(f"group_col '{self.group_col}' not found in X.")
-            groups = X_features[self.group_col].to_numpy()
-            X_features = X_features.drop(columns=[self.group_col])
 
         self.n_features_in_ = X_features.shape[1]
         columns = X_features.columns.tolist()
@@ -404,13 +394,10 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
 
     def _prepare(self, X: Any, ids: Any | None) -> tuple[pd.DataFrame, np.ndarray]:
         check_is_fitted(self)
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        check_id_kind(self._id_kind_, id_array, strict=self.strict)
-        if self.group_col is not None and self.group_col in X_features.columns:
-            X_features = X_features.drop(columns=[self.group_col])
-        fold_indices = route_ids(self.id_to_fold_, id_array)
+        rows = predict_rows(self, X, ids)
+        fold_indices = route_rows(self, rows)
         self.last_routing_ = routing_stats(fold_indices, len(self.meta_models_))
-        return X_features, fold_indices
+        return rows.features, fold_indices
 
     def _routed_meta_inputs(self, X: Any, ids: Any | None):
         """Yield ``(rows, meta_model, meta_X)`` per fold path (``-1`` = general path)."""

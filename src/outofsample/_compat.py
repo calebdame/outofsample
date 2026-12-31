@@ -12,6 +12,7 @@ import numpy as np
 from sklearn.utils.validation import check_is_fitted
 
 from ._routing import as_id_array, route_ids
+from ._rows import check_ids
 
 
 class SHAPWrapper:
@@ -143,8 +144,7 @@ class SHAPWrapper:
 
         X_arr = np.asarray(X)
         ids_arr = as_id_array(ids)
-        if hasattr(self._oos, "_check_predict_ids"):
-            self._oos._check_predict_ids(ids_arr)
+        check_ids(self._oos, ids_arr)
         # Map each ID to its fold (-1 for unseen)
         fold_indices = route_ids(self._oos.id_to_fold_, ids_arr)
         unique_folds = np.unique(fold_indices)

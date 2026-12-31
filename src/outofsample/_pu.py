@@ -40,12 +40,10 @@ from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
 from ._prediction import routing_stats
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
+from ._rows import fit_rows, predict_rows
 from ._validation import (
-    check_id_kind,
-    extract_ids_and_features,
     reset_fitted_state,
     string_feature_names,
-    training_id_kind,
 )
 
 _C_ESTIMATORS = ("e1", "e3", "quantile")
@@ -292,6 +290,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         if uniq != {0, 1}:
             raise ValueError("s must contain both labeled positives (1) and unlabeled (0) rows")
 
+        rows = fit_rows(self, X, ids)
         rng = np.random.RandomState(self.random_state)
         pos_rows = np.flatnonzero(s_arr == 1)
 
@@ -368,8 +367,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         self.oos_scores_ = scores
         self.pu_validation_ = validation
         self.refine_history_ = refine_history
-        id_arr = self._extract_ids(X, ids)
-        self.flipped_ids_ = id_arr[flipped]
+        self.flipped_ids_ = rows.ids[flipped]
         self.classes_ = np.array([0, 1])
         # Routing stats describe prediction calls, not fit's internal scoring
         self.__dict__.pop("_bag_last_routing_", None)
@@ -557,21 +555,6 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         if not 0 <= self.mask_frac < 1:
             raise ValueError(f"mask_frac must be in [0, 1), got {self.mask_frac}")
 
-    def _extract_ids(self, X: Any, ids: Any | None) -> np.ndarray:
-        _X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        return id_array
-
-    def _prepare_features(
-        self, X: Any, ids: Any | None
-    ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray | None]:
-        """Extract features, IDs and, if the column is present, groups."""
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        groups = None
-        if self.group_col is not None and self.group_col in X_features.columns:
-            groups = X_features[self.group_col].to_numpy()
-            X_features = X_features.drop(columns=[self.group_col])
-        return X_features, id_array, groups
-
     def _resolve_c(
         self,
         scores: np.ndarray,
@@ -753,8 +736,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             c_est = self.c_estimator if self.c_estimator != "auto" else "e1"
             c_w = _estimate_c(g[labels == 1], c_est, self.c_quantile)
 
-        # The group column stays in: stage 2 keeps groups together too
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        X_features, id_array, groups = fit_rows(self, X, ids)
+        if groups is not None:  # stage 2 keeps groups together too
+            X_features = X_features.assign(**{str(self.group_col): groups})
         pos = labels == 1
         unl = ~pos
         g_u = g[unl]
@@ -830,10 +814,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         ids: Any | None,
         rng: np.random.RandomState,
     ) -> dict[str, Any]:
-        X_features, id_array, groups = self._prepare_features(X, ids)
-        if self.group_col is not None and groups is None:
-            raise ValueError(f"group_col '{self.group_col}' not found in X.")
-        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
+        X_features, id_array, groups = fit_rows(self, X, ids)
 
         # Bags sample units (IDs, or groups with group_col), never single rows
         # of a unit, and a bag has seen a unit as soon as it trains on one row
@@ -955,11 +936,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             scores = self.pu_estimator_.predict_proba(X, ids=ids)[:, 1]
             return {"scores": scores, "ci": None}
         if self.method == "weighted":
-            X_features, id_array, _groups = self._prepare_features(X, ids)
+            X_features, id_array, _groups = predict_rows(self, X, ids)
             corrected = self.pu_estimator_.predict_proba(X_features, ids=id_array)[:, 1]
             return {"scores": corrected, "ci": None, "corrected": corrected}
-        X_features, id_array, _groups = self._prepare_features(X, ids)
-        check_id_kind(self._id_kind_, id_array, strict=self.strict)
+        X_features, id_array, _groups = predict_rows(self, X, ids)
         rows = route_ids(self._bag_id_to_row_, id_array)
         self._bag_last_routing_ = routing_stats(np.where(rows >= 0, 0, -1), None)
         return self._bag_scores(X_features, id_array)

@@ -32,7 +32,7 @@ def extract_ids_and_features(
     Args:
         X: Input data. Accepts DataFrame, ndarray, or any iterable of rows.
         id_col: Column name (str), positional index (int), or None.
-            When None, row indices (0..n-1) are used as IDs.
+            When None, row positions (0..n-1) are used as IDs.
         ids: Explicit ID array that overrides ``id_col`` extraction.
             Must match the number of rows in X.
 
@@ -41,14 +41,14 @@ def extract_ids_and_features(
             - ``X_features`` is the feature DataFrame with the ID column removed.
             - ``id_array`` is a 1-D numpy array of identifiers.
             - ``id_col_name`` is the resolved column name, or None when IDs
-              came from the row index or from the explicit ``ids`` argument.
+              are row positions or came from the explicit ``ids`` argument.
 
     Raises:
         ValueError: If ``ids`` length doesn't match X, or ``id_col`` is out
             of range or not found in the DataFrame columns.
         TypeError: If X cannot be converted to a DataFrame.
     """
-    X_df = _to_dataframe(X)
+    X_df = to_dataframe(X)
 
     if len(X_df) == 0:
         raise ValueError("X must not be empty")
@@ -81,34 +81,32 @@ def extract_ids_and_features(
     return X_features, id_array, col_name
 
 
-def split_columns(
-    X: Any, id_col: str | int | None, group_col: str | None, *, ids: Any | None = None
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray | None]:
-    """Separate the ID and group columns from the features.
+def split_groups(
+    X: Any, X_features: pd.DataFrame, group_col: str | None
+) -> tuple[pd.DataFrame, np.ndarray | None]:
+    """Separate the group column from the features.
 
     Args:
-        X: Input data.
-        id_col: ID column (see ``extract_ids_and_features``).
+        X: The original input data.
+        X_features: X without its ID column.
         group_col: Name of the group column, or None.
-        ids: Explicit ID array that overrides ``id_col``.
 
     Returns:
-        ``(X_features, id_array, groups)``; ``groups`` is None without
-        ``group_col`` or when X does not have that column.
+        ``(X_features, groups)``; ``groups`` is None without ``group_col`` or
+        when X does not have that column.
     """
-    X_features, id_array, _ = extract_ids_and_features(X, id_col, ids=ids)
     if group_col is None:
-        return X_features, id_array, None
+        return X_features, None
     if group_col in X_features.columns:
         groups = X_features[group_col].to_numpy()
-        return X_features.drop(columns=[group_col]), id_array, groups
+        return X_features.drop(columns=[group_col]), groups
     # The ID column can serve as the group column too
     if isinstance(X, pd.DataFrame) and group_col in X.columns:
-        return X_features, id_array, X[group_col].to_numpy()
-    return X_features, id_array, None
+        return X_features, X[group_col].to_numpy()
+    return X_features, None
 
 
-def _to_dataframe(X: Any) -> pd.DataFrame:
+def to_dataframe(X: Any) -> pd.DataFrame:
     """Convert input to a pandas DataFrame.
 
     Avoids copying if X is already a DataFrame. For numpy arrays, uses

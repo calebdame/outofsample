@@ -15,7 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.base import clone
 
-from ._routing import migrate_pipeline_state, route_ids
+from ._routing import migrate_pipeline_state
+from ._rows import fit_rows, predict_rows, route_rows
 
 
 def predict_oos(
@@ -257,22 +258,17 @@ class OOSPipeline:
         from ._estimators import OOSModel, _OOSBase
         from ._intervals import OOSConformalRegressor
         from ._transformer import OOSTransformer
-        from ._validation import extract_ids_and_features, validate_target
+        from ._validation import validate_target
 
         if self.nested not in ("auto", True, False):
             raise ValueError(f"nested must be 'auto', True or False, got {self.nested!r}")
 
         # Pre-compute fold assignments once so all steps use identical splits
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        X_features, id_array, groups = fit_rows(self, X, ids)
         y_arr = validate_target(y)
-
-        groups = None
-        if (
-            self.group_col is not None
-            and isinstance(X_features, pd.DataFrame)
-            and self.group_col in X_features.columns
-        ):
-            groups = X_features[self.group_col].to_numpy()
+        if self.id_col is None:
+            # The frames passed on to later steps do not have the index of X
+            ids = id_array
 
         # Use a temporary _OOSBase to resolve the splitter
         _final_name, final_est = self.steps[-1]
@@ -334,7 +330,7 @@ class OOSPipeline:
         fold_features = None
         if nested_from is not None:
             if nested_from == 0:
-                start = self._drop_group(X_features)
+                start = X_features
             else:
                 start = self._stage_frame(step_outputs[nested_from - 1], nested_from)
             fold_features = self._fit_fold_chains(start, y_arr, id_array, splits, nested_from)
@@ -497,22 +493,19 @@ class OOSPipeline:
             arr = arr.reshape(-1, 1)
         return pd.DataFrame(arr, columns=[f"{name}_{i}" for i in range(arr.shape[1])])
 
-    def _drop_group(self, X_features: pd.DataFrame) -> pd.DataFrame:
-        if self.group_col is not None and self.group_col in X_features.columns:
-            return X_features.drop(columns=[self.group_col])
-        return X_features
-
     def _final_input(self, X: Any, ids: Any | None) -> tuple[Any, Any]:
         """Features and IDs to pass to the final estimator for prediction."""
+        rows = predict_rows(self, X, ids)
+        id_array = rows.ids
         if not getattr(self, "fold_chains_", None):
+            if self.id_col is None:
+                ids = id_array
             return self._transform_steps(X, ids=ids), ids
         from ._prediction import dispatch_predict
-        from ._validation import extract_ids_and_features
 
         nested_from = self.nested_from_
         assert nested_from is not None  # set whenever fold_chains_ is non-empty
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        current: pd.DataFrame = self._drop_group(X_features)
+        current: pd.DataFrame = rows.features
         # Regular (non-nested) prefix steps, routed by ID as usual
         for stage in range(nested_from):
             _name, oos_t = self.transformers_[stage]
@@ -520,17 +513,15 @@ class OOSPipeline:
                 oos_t.models_,
                 oos_t.general_model_,
                 _as_fitted_frame(current, oos_t),
-                oos_t.id_to_fold_,
-                id_array,
+                route_rows(oos_t, rows),
                 "transform",
             )
             current = self._stage_frame(out, stage + 1)
 
-        fold_of = route_ids(self.final_estimator_.id_to_fold_, id_array)
+        fold_of = route_rows(self.final_estimator_, rows)
         pieces: dict[int, np.ndarray] = {}
         for fold in np.unique(fold_of):
-            rows = np.flatnonzero(fold_of == fold)
-            part = current.iloc[rows].reset_index(drop=True)
+            part = current.iloc[np.flatnonzero(fold_of == fold)].reset_index(drop=True)
             for offset, stage in enumerate(range(nested_from, len(self.steps) - 1)):
                 if fold == -1:
                     oos_t = self.transformers_[stage][1]
