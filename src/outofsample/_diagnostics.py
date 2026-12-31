@@ -426,9 +426,17 @@ def drift_report(
     return pd.DataFrame(rows)
 
 
-def _encode_for_default(df: pd.DataFrame) -> pd.DataFrame:
-    """Prepare mixed-type columns for HistGradientBoostingClassifier."""
+def _encode_for_default(df: pd.DataFrame) -> tuple[pd.DataFrame, list[bool]]:
+    """Prepare mixed-type columns for HistGradientBoostingClassifier.
+
+    Categories are passed as integer codes with a column mask, which every
+    supported scikit-learn version accepts (dtype detection needs 1.4).
+
+    Returns:
+        ``(encoded, is_categorical)``.
+    """
     out = {}
+    categorical = []
     for col in df.columns:
         series = df[col]
         if pd.api.types.is_datetime64_any_dtype(series):
@@ -436,8 +444,12 @@ def _encode_for_default(df: pd.DataFrame) -> pd.DataFrame:
         elif _is_numeric(series):
             out[col] = series
         else:
-            out[col] = series.astype(object).where(series.notna(), None).astype("category")
-    return pd.DataFrame(out, index=df.index)
+            codes = series.astype(object).where(series.notna(), None).astype("category").cat.codes
+            out[col] = codes.astype(float).where(codes >= 0)  # NaN marks missing values
+            categorical.append(True)
+            continue
+        categorical.append(False)
+    return pd.DataFrame(out, index=df.index), categorical
 
 
 def classifier_two_sample_test(
@@ -499,9 +511,9 @@ def classifier_two_sample_test(
     X_all = pd.concat([ref_df, cur_df], ignore_index=True)
     y_all = np.concatenate([np.zeros(len(ref_df), dtype=int), np.ones(len(cur_df), dtype=int)])
     if estimator is None:
-        X_all = _encode_for_default(X_all)
+        X_all, categorical = _encode_for_default(X_all)
         est: Any = HistGradientBoostingClassifier(
-            categorical_features="from_dtype", random_state=random_state
+            categorical_features=categorical, random_state=random_state
         )
     else:
         est = clone(estimator)

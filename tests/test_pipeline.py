@@ -1,6 +1,7 @@
 """Tests for OOSPipeline."""
 
 import numpy as np
+import pytest
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -313,6 +314,7 @@ def _categorical_frame(n=120, seed=0):
 
 class TestSupervisedTransformerSteps:
     def test_target_encoder_step_raises_without_nesting(self):
+        pytest.importorskip("sklearn", minversion="1.3")
         from sklearn.preprocessing import TargetEncoder
 
         X, y = _categorical_frame()
@@ -327,6 +329,8 @@ class TestSupervisedTransformerSteps:
 
     def test_target_encoder_step_warns_without_nesting_when_not_strict(self):
         import pytest
+
+        pytest.importorskip("sklearn", minversion="1.3")
         from sklearn.preprocessing import TargetEncoder
 
         X, y = _categorical_frame()
@@ -343,6 +347,8 @@ class TestSupervisedTransformerSteps:
     def test_supervised_preprocessing_inside_final_step(self):
         """The recommended alternative: each fold model refits the encoder."""
         from sklearn.pipeline import make_pipeline
+
+        pytest.importorskip("sklearn", minversion="1.3")
         from sklearn.preprocessing import TargetEncoder
 
         X, y = _categorical_frame()

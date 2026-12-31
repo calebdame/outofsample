@@ -7,6 +7,7 @@
 - Datetime IDs always match themselves. With `datetime64[ns]` IDs (the default in pandas 2) every training row was silently scored by the general model, i.e. in-sample; the same happened when the unit or type changed between `fit` and `predict` (`ns` vs `us`, `date` vs `datetime`). All wrappers now normalize IDs with one shared function: dates and datetimes match by value in any unit, time-zone-aware datetimes match by instant. Models saved by earlier versions are corrected when they are loaded
 - `OOSPipeline` keeps the time zone of ID and group columns between steps
 - Datetime IDs with sub-microsecond parts and time-zone-aware datetime IDs can be saved with `format="skops"` without listing extra trusted types
+- The default estimator of `classifier_two_sample_test` works on scikit-learn 1.2 and 1.3, the oldest supported versions
 
 ### Changed
 
