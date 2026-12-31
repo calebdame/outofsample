@@ -86,8 +86,6 @@ def test_new_groups_and_missing_groups_use_the_general_model(name):
     new["grp"] = np.where(np.arange(len(X)) < 100, X["grp"], None)
     score(model, new)
     assert model.last_routing_["n_seen"] == 100
-    score(model, new.drop(columns="grp"))
-    assert model.last_routing_["n_general"] == len(X)
 
 
 @pytest.mark.parametrize("name", MODELS)
@@ -118,3 +116,54 @@ def test_time_buckets_as_groups():
     model = OOSClassifier(DecisionTreeClassifier(), group_col="grp", random_state=0).fit(X, y)
     model.predict(X.assign(id=X["id"] + 10_000, grp=[d.date() for d in X["grp"]]))
     assert model.last_routing_["n_general"] == 0
+
+
+class TestMissingGroupColumn:
+    @pytest.mark.parametrize("name", MODELS)
+    def test_new_rows(self, name):
+        X, y = noise_data("int", grouped=True)
+        model, score = _fit(name, X, y)
+        new = X.assign(id=X["id"] + 10_000).drop(columns="grp")
+        with pytest.raises(ValueError, match=r"no column 'grp' .group_col., but 240 rows are new"):
+            score(model, new)
+        with pytest.raises(ValueError, match="no column 'grp'"):
+            routing_report(model, new)
+        relaxed, score = _fit(name, X, y, strict=False)
+        with pytest.warns(UserWarning, match="no column 'grp'"):
+            score(relaxed, new)
+        assert relaxed.last_routing_["n_general"] == 240
+
+    @pytest.mark.parametrize("name", MODELS)
+    def test_known_ids_do_not_need_it(self, name):
+        X, y = noise_data("int", grouped=True)
+        model, score = _fit(name, X, y)
+        np.testing.assert_allclose(score(model, X.drop(columns="grp")), score(model, X))
+
+    def test_without_ids(self):
+        X, y = noise_data("int", grouped=True)
+        X = X.drop(columns="id")
+        tree = DecisionTreeClassifier(random_state=0)
+        model = OOSClassifier(tree, id_col=None, group_col="grp", random_state=0).fit(X, y)
+        assert model.score(X, y) < 0.7
+        with pytest.raises(ValueError, match="no column 'grp'"):
+            model.predict(X.drop(columns="grp"))
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_ids_that_repeat_across_groups(name):
+    """An ID in two groups links them; fit used to be impossible."""
+    X, y = noise_data("int", grouped=True)
+    # The last row of every second group has the ID of the next group's first row
+    ids = X["id"].to_numpy().copy()
+    ids[3::8] = ids[4::8]
+    X["id"] = ids
+    y = np.repeat(y[::8], 8)
+    model, score = _fit(name, X, y)
+    score(model, X)
+    assert model.last_routing_["n_general"] == 0
+    if name == "classifier":
+        for rows in model.oos_index_:
+            others = np.setdiff1d(np.arange(240), rows)
+            assert not set(X["grp"].iloc[rows]) & set(X["grp"].iloc[others])
+            assert not set(ids[rows]) & set(ids[others])
+        assert model.score(X, y) < 0.75

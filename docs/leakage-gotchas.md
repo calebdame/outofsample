@@ -55,9 +55,9 @@ learning the pattern.
 same fold (`GroupKFold`), and `group_col` keeps any coarser grouping together
 (`StratifiedGroupKFold` for classifiers). Under `strict=True`, a custom splitter
 that splits duplicate IDs or groups across folds raises instead of silently
-leaking. When `X` has the group column at predict time, new rows of a known
-group go to the fold model that held the group out, not to the general model,
-which was trained on the group.
+leaking. New rows of a known group go to the fold model that held the group out, not to the general model,
+which was trained on the group. `X` needs the group column for that, so
+`predict` raises if it is missing and some rows are new.
 
 ### 3. Scoring training rows with a model fitted on them
 

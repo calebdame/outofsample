@@ -37,6 +37,7 @@ from ._routing import (
     ids_as_groups,
     migrate_fitted_state,
     split_units,
+    unit_codes,
 )
 from ._rows import Rows, fit_rows, plan_time_folds, predict_rows, route_rows
 from ._sklearn import WrapperTagsMixin, if_estimator_has, merge_sample_weight
@@ -213,6 +214,9 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
 
         # Explicit group_col → use group-aware splitter
         if use_groups:
+            if has_duplicate_ids(ids):
+                # An ID in two groups links them: both go into one fold
+                groups = unit_codes(ids, groups)
             if _stratifiable():
                 return StratifiedGroupKFold(
                     n_splits=n_splits, shuffle=True, random_state=self.random_state
