@@ -105,6 +105,7 @@ _PU_ATTRS = (
     "_id_kind_",
     "_id_source_",
     "_bag_group_to_row_",
+    "_bag_shift_",
 )
 _CQR_ATTRS = (
     "n_features_in_",
