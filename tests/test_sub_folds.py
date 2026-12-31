@@ -32,7 +32,7 @@ def _fit(model, X, y):
 
 
 @pytest.mark.parametrize("unit", ["id", "group"])
-@pytest.mark.parametrize("calibration_cv", ["cross", 2, 5, "hybrid"])
+@pytest.mark.parametrize("calibration_cv", ["cross", 2, 5])
 def test_calibrated_noise_at_chance(calibration_cv, unit):
     aucs = []
     for seed in range(8):

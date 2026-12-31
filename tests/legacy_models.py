@@ -127,6 +127,15 @@ MODELS = {
 }
 
 
+# Fitted with a mode that later versions do not have
+HYBRID = {
+    "calibrated": lambda: oos.OOSCalibratedClassifier(
+        LogisticRegression(), calibration_cv="hybrid", **_COMMON
+    ),
+    "conformal": lambda: oos.OOSConformalRegressor(_LINEAR, conformal_cv="hybrid", **_COMMON),
+}
+
+
 def data(id_type, model_name):
     """Training frame and targets ``(X, y)`` for one saved model."""
     rng = np.random.RandomState(0)
@@ -164,6 +173,14 @@ def main(out_dir):
                     joblib.dump(model, target)
                 else:
                     oos.save_model(model, target, format=fmt)
+    for name, make in HYBRID.items():
+        model = make().fit(*data("int", name))
+        for fmt in formats:
+            target = out_dir / f"hybrid-{name}-{fmt}"
+            if fmt == "pickle":
+                joblib.dump(model, target)
+            else:
+                oos.save_model(model, target, format=fmt)
 
 
 if __name__ == "__main__":

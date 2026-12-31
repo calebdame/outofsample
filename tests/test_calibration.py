@@ -405,7 +405,7 @@ class TestCVCalibrate:
         [
             ({"calibration_cv": 1}, "calibration_cv"),
             ({"calibration_cv": True}, "calibration_cv"),
-            ({"calibration_cv": "hybrid", "hybrid_cv_cal": 1}, "hybrid_cv_cal"),
+            ({"calibration_cv": "hybrid"}, "calibration_cv='hybrid' was removed"),
         ],
     )
     def test_invalid_params_rejected_at_fit_even_via_set_params(
@@ -797,7 +797,7 @@ class TestBinaryLabelValues:
         X["id"] = np.arange(300)
         return X, (X["a"] + rng.randn(300) > 0.5).to_numpy().astype(int)
 
-    @pytest.mark.parametrize("calibration_cv", ["cross", 2, "hybrid"])
+    @pytest.mark.parametrize("calibration_cv", ["cross", 2])
     @pytest.mark.parametrize("method", METHODS)
     @pytest.mark.parametrize(
         "labels", [(1, 2), (-1, 1), (0, 2), ("no", "yes"), (False, True), (0.0, 1.0)], ids=str

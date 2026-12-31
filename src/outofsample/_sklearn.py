@@ -9,6 +9,8 @@ import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils.metaestimators import available_if
 
+from ._removed import migrate_parameters
+
 
 def _has_method(attribute: str, method: str) -> Any:
     """Check for ``available_if``: does the wrapped estimator have ``method``?"""
@@ -59,7 +61,7 @@ class WrapperTagsMixin(BaseEstimator):
     """Take the scikit-learn tags that depend on the wrapped estimator from it."""
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        super().__setstate__(state)
+        super().__setstate__(migrate_parameters(state))
         add_new_parameters(self)
 
     def _wrapped_estimators(self) -> list[Any]:

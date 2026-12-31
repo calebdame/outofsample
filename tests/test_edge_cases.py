@@ -145,7 +145,7 @@ class TestRareClasses:
         with pytest.raises(ValueError, match="no column per class"):
             model.fit(X, y).decision_function(X)
 
-    @pytest.mark.parametrize("calibration_cv", ["cross", 3, "hybrid"])
+    @pytest.mark.parametrize("calibration_cv", ["cross", 3])
     @pytest.mark.parametrize("method", [*METHODS, "auto"])
     def test_calibration_with_four_positives(self, method, calibration_cv):
         X, _rng = _frame(200)

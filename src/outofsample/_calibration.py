@@ -30,6 +30,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
 from ._prediction import drop_unscored, pick_labels
+from ._removed import ExplainsRemovedParameters, refuse_hybrid
 from ._routing import (
     migrate_fitted_state,
     subfold_splits,
@@ -51,7 +52,9 @@ _AUTO_METHODS = ("platt", "beta", "isotonic", "temperature")
 _METHODS = ("auto", "beta", "sigmoid", "platt", "isotonic", "temperature", "venn-abers")
 
 
-class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSCalibratedClassifier(
+    ExplainsRemovedParameters, WrapperTagsMixin, ClassifierMixin, MetaEstimatorMixin, BaseEstimator
+):
     """Calibrated out-of-sample classifier.
 
     Wraps an ``OOSClassifier`` and fits probability calibrators on the
@@ -90,13 +93,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
               into C sub-folds, and C calibrators are fit per fold model in
               a leave-one-sub-fold-out fashion. Higher C means more data per
               calibrator. Each calibrator is model-specific.
-            - ``"hybrid"`` — Average of cross-calibrated and CV-calibrated
-              probabilities. Blends cross-model and model-specific calibration.
-              Use ``hybrid_cv_cal`` to set the number of sub-folds for the
-              CV-calibrate component (default 2).
-        hybrid_cv_cal: Number of sub-folds for the CV-calibrate component
-            when ``calibration_cv="hybrid"``. Default 2. Ignored for other
-            calibration_cv values.
 
     Note:
         Each fold has its own calibrator, because a calibrator must not see
@@ -142,7 +138,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         scoring: str | list[str] | dict[str, Any] | None = None,
         calibration_method: str = "platt",
         calibration_cv: str | int = "cross",
-        hybrid_cv_cal: int = 2,
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
@@ -159,8 +154,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             scoring: Metrics to compute. String, list, dict, or None.
             calibration_method: ``"platt"`` (or ``"sigmoid"``), ``"beta"``, ``"isotonic"``,
                 ``"venn-abers"``, ``"temperature"`` or ``"auto"``.
-            calibration_cv: ``"cross"``, ``"hybrid"``, or an int >= 2.
-            hybrid_cv_cal: Sub-fold count for hybrid's CV-calibrate component.
+            calibration_cv: ``"cross"`` or an int >= 2.
             group_col: Column name for group-aware fold splitting.
             strict: If True (default), conditions that would silently produce
                 in-sample predictions or drop requested metrics raise a
@@ -179,7 +173,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         self.scoring = scoring
         self.calibration_method = calibration_method
         self.calibration_cv = calibration_cv
-        self.hybrid_cv_cal = hybrid_cv_cal
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
@@ -325,25 +318,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             self._fit_cross_calibrate(
                 oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_units
             )
-        elif self.calibration_cv == "hybrid":
-            self._fit_cross_calibrate(
-                oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_units
-            )
-            self._fit_cv_calibrate(
-                oos_probs,
-                oos_y,
-                oos_w,
-                oos_fold_indices,
-                n_folds,
-                is_binary,
-                (oos_ids, oos_groups, oos_units),
-                cv_cal=self.hybrid_cv_cal,
-            )
-            self._calibration_mode_ = "hybrid"
         else:
             raise ValueError(
-                f"calibration_cv must be 'cross', 'hybrid', or an int >= 2, "
-                f"got {self.calibration_cv!r}"
+                f"calibration_cv must be 'cross' or an int >= 2, got {self.calibration_cv!r}"
             )
 
         # 4. General model calibrator — trained on raw OOS probs
@@ -394,10 +371,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             )
         cal_cv = self.calibration_cv
         is_int = isinstance(cal_cv, int) and not isinstance(cal_cv, bool)
-        if not (is_int or cal_cv in ("cross", "hybrid")):
-            raise ValueError(
-                f"calibration_cv must be 'cross', 'hybrid', or an int >= 2, got {cal_cv!r}"
-            )
+        refuse_hybrid("calibration_cv", cal_cv)
+        if not (is_int or cal_cv == "cross"):
+            raise ValueError(f"calibration_cv must be 'cross' or an int >= 2, got {cal_cv!r}")
         if is_int and int(cal_cv) < 2:
             raise ValueError(f"calibration_cv int must be >= 2, got {cal_cv}")
         if isinstance(self.cv, TimeFolds) and cal_cv != "cross":
@@ -405,9 +381,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 "cv=TimeFolds(...) needs calibration_cv='cross': sub-folds would calibrate a "
                 "row with later rows of its block."
             )
-        hyb = self.hybrid_cv_cal
-        if isinstance(hyb, bool) or not isinstance(hyb, int) or hyb < 2:
-            raise ValueError(f"hybrid_cv_cal must be an int >= 2, got {hyb!r}")
 
     # ------------------------------------------------------------------
     # Calibration strategies
@@ -465,7 +438,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         n_folds: int,
         is_binary: bool,
         oos_keys: tuple[np.ndarray, np.ndarray | None, np.ndarray],
-        cv_cal: int | None = None,
     ) -> None:
         """CV-calibrate: sub-fold calibration within each OOS fold.
 
@@ -483,12 +455,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             is_binary: Whether this is binary classification.
             oos_keys: ID, group and unit (linked IDs and groups) of each OOS
                 prediction; the groups are None without ``group_col``.
-            cv_cal: Number of sub-folds. If None, uses ``self.calibration_cv``.
         """
-        if cv_cal is None:
-            cv_cal = self.calibration_cv if isinstance(self.calibration_cv, int) else None
-        if not isinstance(cv_cal, int) or cv_cal < 2:
-            raise ValueError(f"calibration_cv must be >= 2, got {cv_cal}")
+        cv_cal = int(self.calibration_cv)
 
         # For each fold, build sub-fold calibrators
         # Store: per fold, a list of (calibrator, sub_fold_mask) pairs
@@ -566,10 +534,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             calibrated = self._predict_cross(raw_probs, rows, is_binary)
         elif self._calibration_mode_ == "cv_calibrate":
             calibrated = self._predict_cv_calibrate(raw_probs, rows, is_binary)
-        elif self._calibration_mode_ == "hybrid":
-            cross_probs = self._predict_cross(raw_probs, rows, is_binary)
-            cv_probs = self._predict_cv_calibrate(raw_probs, rows, is_binary)
-            calibrated = 0.5 * cross_probs + 0.5 * cv_probs
         else:
             raise ValueError(f"Unknown calibration mode: {self._calibration_mode_!r}")
 

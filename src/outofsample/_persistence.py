@@ -41,6 +41,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import clone
 
+from ._removed import migrate_parameters
 from ._routing import (
     id_keys,
     migrate_fitted_state,
@@ -77,7 +78,6 @@ _CONFORMAL_ATTRS = (
     "_group_to_subfold_",
     "_n_sub_",
     "_subfold_train_pos_",
-    "_hybrid_train_pos_",
     "conformal_scores_",
     "_score_fold_indices_",
     "mondrian_bin_edges_",
@@ -756,7 +756,7 @@ def _load_calibrated(base: Path, store: _Store) -> Any:
 
     state = store.load(base, "state")
     inner = _load_any(base / "inner", store)
-    obj = OOSCalibratedClassifier(estimator=inner.estimator, **state["params"])
+    obj = OOSCalibratedClassifier(estimator=inner.estimator, **migrate_parameters(state["params"]))
     obj.oos_classifier_ = inner
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
@@ -780,7 +780,7 @@ def _load_conformal(base: Path, store: _Store) -> Any:
 
     state = store.load(base, "state")
     inner = _load_any(base / "inner", store)
-    obj = OOSConformalRegressor(estimator=inner.estimator, **state["params"])
+    obj = OOSConformalRegressor(estimator=inner.estimator, **migrate_parameters(state["params"]))
     obj.oos_regressor_ = inner
     for k, v in state["attrs"].items():
         setattr(obj, k, v)
