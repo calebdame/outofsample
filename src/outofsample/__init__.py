@@ -10,6 +10,7 @@ from ._cqr import OOSConformalQuantileRegressor
 from ._diagnostics import routing_report
 from ._estimators import OOSClassifier, OOSModel, OOSRegressor
 from ._intervals import OOSConformalRegressor
+from ._leak_check import LeakFinding, LeakReport, leak_check
 from ._persistence import UntrustedTypesError, get_untrusted_types, load_model, save_model
 from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
@@ -22,6 +23,8 @@ from ._time import TimeFolds
 from ._transformer import OOSTransformer
 
 __all__ = [
+    "LeakFinding",
+    "LeakReport",
     "OOSCalibratedClassifier",
     "OOSClassifier",
     "OOSConformalClassifier",
@@ -40,6 +43,7 @@ __all__ = [
     "TimeFolds",
     "UntrustedTypesError",
     "get_untrusted_types",
+    "leak_check",
     "load_model",
     "predict_oos",
     "routing_report",

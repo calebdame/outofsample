@@ -544,6 +544,44 @@ table[table["flagged"]]                  # likely label errors
 | `flagged` | Classification only: likely label error by confident learning (Northcutt et al., 2021) |
 
 Read the table as a list of rows to check, not as a list of errors. A row is suspicious when the label is wrong, and also when the model cannot predict the row. On six public datasets with 5% of the labels replaced at random, the flags held 77% of the replaced labels, and 45% of the flagged rows were replaced labels (16% to 78%, depending on the dataset). Errors that follow the features (two classes confused on the same kind of row) are mostly missed. [docs/suspicious-rows.md](docs/suspicious-rows.md) has the method, the measurements behind the defaults and the cases where it does not work.
+## Leak Check
+
+`leak_check` looks for target leakage in one call. It takes an estimator (or a wrapper, fitted or not) and the data, and reports what looks like leakage, how sure it is, and what to do.
+
+```python
+from outofsample import leak_check
+
+report = leak_check(model, X, y, group_col="patient", time_col="visit_date")
+print(report)
+```
+
+```
+Leak check, 600 rows: 1 high
+  evaluated roc_auc 0.997  (random folds)
+  honest    roc_auc 0.533  (kept together: groups)
+HIGH   groups: Suspicious: 600 rows share their 'patient' with a row in different folds, and roc_auc is about 0.419 higher than with them kept together (p < 0.001).
+       Do: Keep groups together: pass group_col='patient' to the wrapper.
+Passed: target_encoding, target_proxy, id_columns, ids, duplicates, near_duplicates, time
+Not run: routing, pipeline, score_gap
+```
+
+For a scikit-learn estimator the evaluation under test is plain cross-validation on random rows; for a wrapper it is the wrapper's own folds (`X`, `y` are then its training data).
+
+| Check | Finds |
+|---|---|
+| `ids`, `groups` | Rows that share an ID or a group in different folds, and a score that is higher because of it. Without `group_col`: a group key (such as a patient number) left among the features |
+| `duplicates`, `near_duplicates` | Exact and near copies of a row in different folds |
+| `time` | Random folds that score higher than folds of whole time blocks (`time_col`) |
+| `target_proxy` | The target left in `X`, or one column that alone predicts it almost perfectly while the others cannot |
+| `id_columns` | ID-like columns that carry signal about the target |
+| `target_encoding` | A column that equals a per-category statistic of the target computed on all rows |
+| `routing` | Rows of a fitted wrapper that no fold model holds out (IDs that do not route) |
+| `pipeline` | Steps that use the target and were fitted outside the folds (pipelines saved by 1.1.0) |
+| `score_gap` | A `claimed_score` from your own evaluation that is above the honest score |
+
+Every finding has a severity, the evidence and an advice (`report.findings`, `report.to_frame()`, `report.to_dict()`). Two named settings decide the severity: `alpha` (default 0.01) is the error rate of every statistical claim, `tolerance` (default 0.01) is the smallest score inflation worth acting on. `"high"` means the score is inflated by more than `tolerance` with error rate `alpha`. Facts (copies, unrouted IDs, an encoding that reproduces the target means) are marked `proven`; everything else is worded as suspicious, because a score difference does not prove how the model will be used. `strict=True` raises on a high-severity finding, for use in a test suite.
+
+Method, evaluation on public data and limits: [docs/leak-check.md](docs/leak-check.md).
 
 ## API Reference
 
@@ -574,6 +612,7 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `predict_oos(estimator, X, y, ...)` | One-shot OOS predictions |
 | `save_model` / `load_model` | Persistence (`format="joblib"` or `"skops"`) |
 | `get_untrusted_types` | Types a skops artifact needs trusted before loading |
+| `leak_check(estimator, X, y)` | Look for target leakage: findings with severity, evidence and advice |
 | `routing_report(model, X)` | Share of rows routed to fold models vs the general model |
 | `suspicious_rows(model, X, y)` | Rows ranked by disagreement between label and out-of-sample prediction |
 
