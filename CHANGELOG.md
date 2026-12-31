@@ -88,7 +88,24 @@ The sections below have the details.
 - `OOSConformalClassifier` scores a label with the probability ranked above it, without its own probability, when `randomized=False` (APS and RAPS). Coverage stays guaranteed and the sets get much smaller for confident models: a label with probability 1 used to have the worst possible score, so random forests got sets of nearly all classes
 - `scoring="log_loss"` reports the log loss itself, not its negative (use `"neg_log_loss"` for that)
 - With explicit `ids=`, a column named `id_col` in `X` is dropped and not used as a feature
-- Faster, with the same results: Venn-ABERS prediction (a lookup table built in `fit`; 1 million rows took 20 s and take 0.3 s), CV+ intervals (a search over sorted residuals), `coverage_curve` (the models predict once for all alphas), nested stacking (half as many inner fits), sub-fold routing, checks of string IDs, and precision, recall and F1. Calibrated and conformal models with integer `calibration_cv`/`conformal_cv` are smaller on disk. Files from 1.1.0 can still be read
+- Faster, with the same results. Best of three runs of 1.1.0 and this version on the same machine (8 cores, scikit-learn models that take little time themselves, 1 million rows and 20 features if not noted):
+
+  | Task | 1.1.0 | Now |
+  |---|---|---|
+  | Venn-ABERS, predict 1 million rows | 39 s | 1.2 s |
+  | Venn-ABERS, predict one row | 1.6 s | 0.001 s |
+  | Venn-ABERS, fit (builds a lookup table now) | 8.3 s | 12.4 s |
+  | CV+ intervals for 500 new rows | 23 s | 0.05 s |
+  | `coverage_curve` (the models predict once for all alphas) | 6.4 s | 3.0 s |
+  | Stacking with 5 folds, fit on 100,000 rows (half as many inner fits) | 32 s | 21 s |
+  | `calibration_cv=5`, save | 15.5 s | 2.6 s |
+  | `calibration_cv=5`, load | 5.6 s | 1.7 s |
+  | `calibration_cv=5`, size on disk | 46 MB | 16 MB |
+  | `OOSClassifier`, fit with integer IDs | 11.4 s | 6.5 s |
+  | `OOSClassifier`, predict training rows with integer IDs | 0.9 s | 0.6 s |
+  | `OOSClassifier`, predict training rows with string IDs (more checks) | 1.0 s | 1.4 s |
+
+  Models saved by 1.1.0 can still be read
 - A splitter that breaks the out-of-sample guarantee is refused before any model is trained, not after
 - `OOSPUClassifier` estimates the labeling propensity `c_` and the class prior `prior_` with a new default, `c_estimator="top"`: the largest labeled share among the best-scored rows of the out-of-sample ranking (one standard error taken off, regions of 30 rows or more), on the scores of the base model before calibration. The former default `"e1"` (mean calibrated score of the labeled positives) is `c` times the average of `P(y=1|x)` over the positives, so with overlapping classes the prior came out about twice too large: 0.49 for a true 0.24 on adult, 0.31 for 0.12 on bank (mean absolute error 0.23 on seven public datasets, 0.08 now; 0.27 and 0.12 on a study of 3852 problems from 19 datasets). `"e1"`, `"e3"`, `"quantile"` and `"auto"` (which picks among these three) are still available and unchanged. `prior_` is the largest prior the data allow: it is right when some region holds only positives and too large otherwise, which PU data cannot show; see "How far to trust `prior_` and `c_`" in the README for the measured errors
 - `c_ci_` and `prior_ci_` of the new estimator are analytic (Wilson bounds) instead of a bootstrap: the upper end of `prior_ci_` holds whenever labels are selected at random, the lower end assumes a region with only positives. The bootstrap interval of `"e1"` contained the true prior in 4% of the study problems, the new one in 90% to 95% with a pure positive region and in 78% overall. `pu_validation_["c_region"]` reports the top region the estimate rests on, and a `UserWarning` is raised when the prior is poorly determined (interval wider than 0.3 or reaching 1)

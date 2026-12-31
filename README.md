@@ -581,7 +581,7 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 
 **Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, and float IDs too large to be exact. Pass `strict=False` to downgrade these to warnings.
 
-**Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (about 2.6 times faster on 30,000 rows with 4 threads). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
+**Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (on 20,000 rows, 5 folds took 19 s and not 59 s). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
 
 **Metrics.** `cv_results_` has accuracy, F1, precision, recall, log loss and, for binary targets, ROC AUC by default; R², MSE and MAE for regressors. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
 
