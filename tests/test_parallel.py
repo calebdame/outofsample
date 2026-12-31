@@ -125,7 +125,7 @@ def test_order_errors_and_thread_limits():
 def test_every_wrapper_has_the_parameter():
     for name in outofsample.__all__:
         cls = getattr(outofsample, name)
-        if name.startswith("OOS") and name not in ("OOSModel", "OOSPUClassifier"):
+        if name.startswith("OOS") and name != "OOSModel":
             assert "n_jobs" in inspect.signature(cls).parameters, name
 
 

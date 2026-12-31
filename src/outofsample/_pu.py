@@ -46,6 +46,7 @@ from ._prediction import routing_stats
 from ._prior import C_ESTIMATORS, estimate_c, top_region
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
 from ._rows import Rows, fit_rows, look_up, predict_rows, with_group_column
+from ._sklearn import add_new_parameters
 from ._validation import (
     reset_fitted_state,
     string_feature_names,
@@ -179,6 +180,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             prediction IDs whose type differs from the training IDs raise a
             ``ValueError`` instead of a ``UserWarning`` (they would otherwise
             produce in-sample scores).
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other. The bags of
+            ``method="bagging"`` are always fitted one after the other.
 
     Note:
         What ``prior_`` can and cannot tell. PU data alone do not determine
@@ -279,6 +283,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         patience: int = 2,
         tol: float = 1e-4,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         self.estimator = estimator
         self.method = method
@@ -304,12 +309,14 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         self.patience = patience
         self.tol = tol
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "c_")
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        add_new_parameters(self)
         migrate_fitted_state(self)
 
     # ------------------------------------------------------------------
@@ -879,6 +886,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             verbose=self.verbose,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         with warnings.catch_warnings():
             # Duplicated IDs are the point: they force group-consistent folds
@@ -899,6 +907,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 verbose=self.verbose,
                 group_col=self.group_col,
                 strict=self.strict,
+                n_jobs=self.n_jobs,
             )
         else:
             inner = OOSCalibratedClassifier(
@@ -910,6 +919,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 calibration_method=self.calibration_method,
                 group_col=self.group_col,
                 strict=self.strict,
+                n_jobs=self.n_jobs,
             )
         inner.fit(X, labels, ids=ids)
         # predict_proba on training rows routes through the held-out fold

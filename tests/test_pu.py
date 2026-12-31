@@ -196,6 +196,29 @@ class TestBaggingPU:
         assert probs.shape == (len(X), 2)
 
 
+class TestParallelFolds:
+    @pytest.mark.parametrize("method", ["elkan-noto", "weighted"])
+    def test_same_result_as_sequential(self, pu_data, method):
+        X, s, _y = pu_data
+        kwargs = dict(method=method, cv=3, random_state=0)
+        sequential = OOSPUClassifier(_base_est(), **kwargs).fit(X, s)
+        parallel = OOSPUClassifier(_base_est(), n_jobs=3, **kwargs).fit(X, s)
+        assert parallel.pu_estimator_.n_jobs == 3
+        assert parallel.c_ == sequential.c_
+        np.testing.assert_array_equal(parallel.predict_proba(X), sequential.predict_proba(X))
+
+    def test_model_pickled_without_the_parameter(self, pu_data):
+        import pickle
+
+        X, s, _y = pu_data
+        model = OOSPUClassifier(_base_est(), cv=3, random_state=0).fit(X, s)
+        del model.n_jobs
+        restored = pickle.loads(pickle.dumps(model))
+        assert restored.n_jobs is None
+        clone(restored)
+        restored.predict(X)
+
+
 class TestBagScoreQuantiles:
     @pytest.mark.parametrize("q", [0.05, 0.5, 0.95, 0.975, 0.0, 1.0])
     def test_matches_nanquantile(self, q):
