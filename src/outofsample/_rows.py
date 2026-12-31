@@ -3,10 +3,11 @@
 Every wrapper splits its input with ``fit_rows`` and ``predict_rows``, so the
 rules that decide which ID (and group) a row has are defined once.
 
-With ``id_col=None`` the ID is the index label of a DataFrame whose index is
-unique, and the row position otherwise. Positions only identify a row when the
-same rows come back in the same order, so ``fit`` records where the IDs came
-from (``_id_source_``) and prediction calls refuse positions that cannot match.
+With ``id_col=None`` the ID of a row is a fingerprint of its content (see
+``_fingerprint``): the features and, if used, the group and the time. A row of
+the training data is then recognized in any order, subset or container, and
+anything else counts as a new row. ``fit`` records how the rows were identified
+in ``_id_source_``.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._routing import as_id_array, id_keys, route_ids
+from ._fingerprint import content_ids
+from ._routing import id_keys, route_ids
 from ._time import TimeFolds, plan_folds, route_by_time
 from ._validation import (
     check_id_kind,
@@ -40,17 +42,15 @@ class Rows:
     groups: np.ndarray | None
     #: Time column of ``cv=TimeFolds(...)``
     times: Any = None
+    #: True if the IDs are fingerprints of the content
+    by_content: bool = False
 
     def __iter__(self) -> Iterator[Any]:
         return iter((self.features, self.ids, self.groups))
 
 
-def _has_index_ids(X: Any) -> bool:
-    return isinstance(X, pd.DataFrame) and X.index.is_unique
-
-
-def _split(X: Any, est: Any, ids: Any | None, *, use_index: bool) -> Rows:
-    """Separate IDs, groups and features."""
+def _split(X: Any, est: Any, ids: Any | None, *, by_position: bool = False) -> Rows:
+    """Separate IDs, groups, times and features."""
     if (
         ids is not None
         and isinstance(est.id_col, str)
@@ -59,22 +59,21 @@ def _split(X: Any, est: Any, ids: Any | None, *, use_index: bool) -> Rows:
         and est.id_col not in getattr(est, "feature_names_in_", ())
     ):
         X = X.drop(columns=[est.id_col])
-    if ids is None and est.id_col is None:
-        X = to_dataframe(X)
-        ids = as_id_array(X.index.to_numpy()) if use_index else np.arange(len(X))
+    no_ids = ids is None and est.id_col is None
     features, id_array, _ = extract_ids_and_features(X, est.id_col, ids=ids)
     features, groups = split_groups(X, features, getattr(est, "group_col", None))
     times = None
     cv = getattr(est, "cv", None)
-    if isinstance(cv, TimeFolds) and isinstance(X, pd.DataFrame) and cv.time_col in X.columns:
+    if isinstance(cv, TimeFolds) and cv.time_col in X.columns:
         times = X[cv.time_col].array
         if cv.time_col in features.columns:
             features = features.drop(columns=[cv.time_col])
-    return Rows(features, id_array, groups, times)
-
-
-def _equals_positions(ids: np.ndarray) -> bool:
-    return ids.dtype.kind in "iu" and np.array_equal(ids, np.arange(len(ids)))
+    by_content = no_ids and not by_position
+    if by_content:
+        columns = [features.iloc[:, j] for j in range(features.shape[1])]
+        columns.extend(extra for extra in (groups, times) if extra is not None)
+        id_array = content_ids(columns, len(features))
+    return Rows(features, id_array, groups, times, by_content)
 
 
 def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
@@ -95,9 +94,8 @@ def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
         ValueError: If ``group_col`` is not in X or the IDs cannot identify
             rows (see ``training_id_kind``).
     """
-    use_index = _has_index_ids(X)
     X = to_dataframe(X)
-    rows = _split(X, est, ids, use_index=use_index)
+    rows = _split(X, est, ids)
     if isinstance(getattr(est, "cv", None), TimeFolds):
         if not getattr(est, "_supports_time_folds", False):
             raise ValueError(f"{type(est).__name__} does not support cv=TimeFolds(...)")
@@ -114,23 +112,8 @@ def fit_rows(est: Any, X: Any, ids: Any | None) -> Rows:
             "group_col must be a column name in the input DataFrame."
         )
     est._id_kind_ = training_id_kind(rows.ids, strict=est.strict)
-    est._id_source_ = _id_source(est, rows, ids, use_index=use_index)
+    est._id_source_ = {"kind": "content" if rows.by_content else "given"}
     return rows
-
-
-def _id_source(est: Any, rows: Rows, ids: Any | None, *, use_index: bool) -> dict[str, Any]:
-    if ids is not None or est.id_col is not None:
-        return {"kind": "given", "n_rows": None}
-    # n_rows: set when positions identify the training rows
-    n_rows = len(rows.ids) if not use_index or _equals_positions(rows.ids) else None
-    return {"kind": "index" if use_index else "position", "n_rows": n_rows}
-
-
-def update_id_source(est: Any, rows: Rows) -> None:
-    """Record the size of the new training set after ``refresh``."""
-    source = getattr(est, "_id_source_", None)
-    if source is not None and source["kind"] != "given":
-        est._id_source_ = _id_source(est, rows, None, use_index=source["kind"] == "index")
 
 
 def _id_map(est: Any) -> dict[Any, Any]:
@@ -166,9 +149,7 @@ def fitted_id_kind(est: Any) -> str | None:
     return est._id_kind_
 
 
-def predict_rows(
-    est: Any, X: Any, ids: Any | None, *, check: bool = True, new_rows: bool = False
-) -> Rows:
+def predict_rows(est: Any, X: Any, ids: Any | None, *, check: bool = True) -> Rows:
     """Split prediction data, identifying rows the way ``fit`` did.
 
     Args:
@@ -177,42 +158,40 @@ def predict_rows(
         ids: Explicit ID array, or None.
         check: Raise (``strict``) or warn when the IDs cannot match the
             training IDs. False when the same input was checked before.
-        new_rows: True for ``refresh``, where rows are added at the end, so
-            positions identify the known rows although the row count changed.
 
     Returns:
         The rows; ``groups`` is None when X has no group column.
     """
-    has_index_ids = _has_index_ids(X)
     X = to_dataframe(X)
-    use_index = False
+    by_position = False
     if ids is None and est.id_col is None:
         source = _fitted_id_source(est)
-        use_index = source["kind"] == "index" and has_index_ids
-        if check and not use_index:
-            _check_positions(est, source, len(X), new_rows=new_rows)
-    rows = _split(X, est, ids, use_index=use_index)
+        by_position = source["kind"] != "content"
+        if check and by_position:
+            _check_positions(est, source, len(X))
+    rows = _split(X, est, ids, by_position=by_position)
     if check:
         check_ids(est, rows.ids)
         _check_groups(est, rows.groups)
     return rows
 
 
-def _check_positions(est: Any, source: dict[str, Any], n_rows: int, *, new_rows: bool) -> None:
-    """Refuse row positions as IDs unless they can be those of the training rows."""
-    if source["kind"] == "given":
-        reason = "the model was fitted with explicit ids"
-    elif source["n_rows"] is None:
-        reason = "the model was fitted on a DataFrame and identifies rows by their index labels"
-    elif n_rows != source["n_rows"] and not new_rows:
-        reason = f"X has {n_rows} rows and the model was fitted on {source['n_rows']}"
-    else:
+def _check_positions(est: Any, source: dict[str, Any], n_rows: int) -> None:
+    """Refuse to identify rows by position, except for old models and equal length."""
+    if source["kind"] == "position" and n_rows == source["n_rows"]:
         return
-    message = (
-        f"Row positions cannot identify the rows of X: {reason}. A training row at another "
-        "position would be scored by a model that was trained on it. Pass ids=, use an "
-        "id_col, or fit and predict on DataFrames with a unique index."
-    )
+    if source["kind"] == "given":
+        message = (
+            "The model was fitted with explicit ids, but none were passed now, so training "
+            "rows cannot be told from new ones. Pass ids= here as well."
+        )
+    else:
+        message = (
+            f"X has {n_rows} rows and the model was fitted on {source['n_rows']} by outofsample "
+            "1.1.0 or earlier, which knows its training rows by their position only. A "
+            "training row at another position would be scored by a model that was trained on "
+            "it. Fit the model again (rows are then recognized by their content) or pass ids=."
+        )
     if getattr(est, "strict", True):
         raise ValueError(message + " Pass strict=False to only warn.")
     warnings.warn(message, UserWarning, stacklevel=5)

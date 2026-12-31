@@ -385,9 +385,13 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             # IDs that no fold holds out are known, but have no score
             self.id_to_fold_ = dict.fromkeys(id_keys(rows.ids), UNSCORED)
         else:
-            splitter, groups = self._get_splitter(rows.features, y_arr, rows.ids, rows.groups)
-            self.cv_strategy_ = splitter
-            splits = list_splits(splitter, rows.features, y_arr, groups)
+            distinct = self._splits_of_distinct_rows(rows, y_arr)
+            if distinct is not None:
+                splits = distinct
+            else:
+                splitter, groups = self._get_splitter(rows.features, y_arr, rows.ids, rows.groups)
+                self.cv_strategy_ = splitter
+                splits = list_splits(splitter, rows.features, y_arr, groups)
             self.id_to_fold_ = {}
         self.oos_index_ = [oos_idx for _train, oos_idx in splits]
         self.oos_ids_ = [rows.ids[oos_idx] for _train, oos_idx in splits]
@@ -395,6 +399,54 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         for fold, oos_ids in enumerate(self.oos_ids_):
             self.id_to_fold_.update(dict.fromkeys(id_keys(oos_ids), fold))
         return splits
+
+    def _splits_of_distinct_rows(
+        self, rows: Rows, y_arr: np.ndarray
+    ) -> list[tuple[np.ndarray, np.ndarray]] | None:
+        """Folds for rows without IDs, some of which are identical.
+
+        Identical rows cannot be told apart later, so they share a fold. The
+        folds are made for the distinct rows and extended to their copies,
+        which keeps the class balance.
+
+        Returns:
+            The splits, or None if the usual rules apply: with IDs or groups,
+            a custom splitter, or only distinct rows.
+        """
+        n_splits = check_cv(self.cv)
+        if not rows.by_content or rows.groups is not None or not isinstance(n_splits, int):
+            return None
+        codes, distinct = pd.factorize(rows.ids)
+        if len(distinct) == len(codes):
+            return None
+        warnings.warn(
+            f"{len(codes) - len(distinct)} of {len(codes)} rows repeat the features of another "
+            "row. Without IDs they cannot be told apart, so identical rows share a fold. If they "
+            "belong to different people or events, use id_col or pass ids=.",
+            UserWarning,
+            stacklevel=4,
+        )
+        if len(distinct) < n_splits:
+            raise ValueError(
+                f"X has only {len(distinct)} different rows, too few for {n_splits} folds. Use "
+                "id_col or pass ids= to treat identical rows as different ones."
+            )
+        first = np.unique(codes, return_index=True)[1]
+        splitter, _groups = self._get_splitter(
+            rows.features.iloc[first], y_arr[first], rows.ids[first], None
+        )
+        if isinstance(splitter, StratifiedKFold):
+            _labels, counts = np.unique(y_arr[first], return_counts=True)
+            if counts.max() < n_splits:  # not possible with so few distinct rows
+                splitter = KFold(n_splits, shuffle=True, random_state=self.random_state)
+        self.cv_strategy_ = splitter
+        fold_of_code = np.empty(len(distinct), dtype=np.int64)
+        for k, (_train, test) in enumerate(
+            list_splits(splitter, rows.features.iloc[first], y_arr[first], None)
+        ):
+            fold_of_code[test] = k
+        fold = fold_of_code[codes]
+        return [(np.flatnonzero(fold != k), np.flatnonzero(fold == k)) for k in range(n_splits)]
 
     def _general_rows(self) -> np.ndarray | None:
         """Training rows of the general model; None for all of them."""
@@ -457,10 +509,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         if n_leaky:
             clean = False
             self._integrity_issue(
-                f"{n_leaky} IDs are routed to a fold model that was trained on a row "
-                "with the same ID: the CV splitter placed duplicate IDs in different "
-                "folds. Their predictions are not out-of-sample. Use group_col, an "
-                "integer cv (duplicate IDs are then grouped automatically), or a "
+                f"{n_leaky} IDs (or, without IDs, identical rows) are routed to a fold model "
+                "that was trained on a row with the same ID: the CV splitter placed "
+                "duplicate IDs in different folds. Their predictions are not out-of-sample. "
+                "Use group_col, an integer cv (duplicate IDs are then grouped automatically), or a "
                 "group-aware splitter."
             )
 
@@ -714,9 +766,9 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         A scikit-learn-compatible classifier implementing ``fit`` and
         ``predict`` (and optionally ``predict_proba``).
     id_col : str, int, or None, default="id"
-        Column name or index for unique identifiers. ``None`` uses the
-        index of a DataFrame when it is unique, else row positions (see
-        "ID matching" in the README).
+        Column name or index for unique identifiers. ``None``
+        recognizes training rows by their content (see "Without an ID
+        column" in the README).
     cv : int or CV splitter, default=5
         Number of folds, a scikit-learn splitter instance, a list of splits,
         or ``TimeFolds`` for folds in time order.
@@ -863,9 +915,9 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         A scikit-learn-compatible regressor implementing ``fit`` and
         ``predict``.
     id_col : str, int, or None, default="id"
-        Column name or index for unique identifiers. ``None`` uses the
-        index of a DataFrame when it is unique, else row positions (see
-        "ID matching" in the README).
+        Column name or index for unique identifiers. ``None``
+        recognizes training rows by their content (see "Without an ID
+        column" in the README).
     cv : int or CV splitter, default=5
         Number of folds, a scikit-learn splitter instance, a list of splits,
         or ``TimeFolds`` for folds in time order.
