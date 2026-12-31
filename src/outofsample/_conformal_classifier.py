@@ -93,6 +93,9 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         verbose: Verbosity level.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         scoring: Metrics computed on the OOS folds.
         alpha: Miscoverage rate. Default 0.1: sets contain the true label
             for at least 90% of rows.
@@ -159,6 +162,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         """Initialize the conformal classifier. See the class docstring."""
         self.estimator = estimator
@@ -178,6 +182,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_classifier_") and self.oos_classifier_.__sklearn_is_fitted__()
@@ -278,9 +283,10 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
-        if not hasattr(self.oos_classifier_.general_model_, "predict_proba"):
+        if not hasattr(self.oos_classifier_._any_model(), "predict_proba"):
             raise ValueError(
                 f"{type(self.estimator).__name__} does not implement predict_proba, "
                 "which conformal prediction sets require"
@@ -368,6 +374,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         check_is_fitted(self)
         if alpha is not None and (isinstance(alpha, bool) or not 0 < alpha < 1):
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+        self.oos_classifier_.new_rows = self.new_rows
         probs = self.oos_classifier_.predict_proba(X, ids=ids)
         scores = self._scores(probs, self._own_mass_share(X, ids))
 
@@ -400,6 +407,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             Array of shape ``(n_samples,)``.
         """
         check_is_fitted(self)
+        self.oos_classifier_.new_rows = self.new_rows
         return self.oos_classifier_.predict(X, ids=ids)
 
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
@@ -413,6 +421,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             Array of shape ``(n_samples, n_classes)``.
         """
         check_is_fitted(self)
+        self.oos_classifier_.new_rows = self.new_rows
         return self.oos_classifier_.predict_proba(X, ids=ids)
 
     def coverage(

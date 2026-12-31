@@ -115,6 +115,9 @@ class OOSConformalQuantileRegressor(
         verbose: Verbosity level.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         scoring: Metrics computed on the OOS folds of the quantile models.
         alpha: Miscoverage rate. Default 0.1 gives 90% intervals; the
             quantile models target ``alpha/2`` and ``1 - alpha/2``.
@@ -182,6 +185,7 @@ class OOSConformalQuantileRegressor(
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         """Initialize the CQR wrapper. See the class docstring for arguments."""
         self.estimator = estimator
@@ -198,6 +202,7 @@ class OOSConformalQuantileRegressor(
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def _wrapped_estimators(self) -> list[Any]:
         return [self.estimator, self.lower_estimator, self.upper_estimator]
@@ -307,6 +312,7 @@ class OOSConformalQuantileRegressor(
             "group_col": self.group_col,
             "strict": self.strict,
             "n_jobs": self.n_jobs,
+            "new_rows": self.new_rows,
         }
         self.lower_regressor_ = OOSRegressor(estimator=lower_est, **common)
         self.lower_regressor_.fit(X, y_arr, ids=ids, **fit_params)
@@ -394,6 +400,8 @@ class OOSConformalQuantileRegressor(
         check_is_fitted(self)
         if alpha is not None and (isinstance(alpha, bool) or not 0 < alpha < 1):
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+        for model in (self.lower_regressor_, self.upper_regressor_):
+            model.new_rows = self.new_rows
         q_lo, q_hi = _ordered(
             self.lower_regressor_.predict(X, ids=ids), self.upper_regressor_.predict(X, ids=ids)
         )

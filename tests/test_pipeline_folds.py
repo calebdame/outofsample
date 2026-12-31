@@ -126,7 +126,7 @@ class TestSameAsScikitLearnPipeline:
 
     def test_cqr(self, data):
         X, _, y = data
-        final = OOSConformalQuantileRegressor(QuantileRegressor(alpha=0), alpha=0.2)
+        final = OOSConformalQuantileRegressor(QuantileRegressor(alpha=0, solver="highs"), alpha=0.2)
         pipe = OOSPipeline([("scale", StandardScaler()), ("cqr", final)], **K).fit(X, y)
         assert 0.75 < pipe.coverage(X, y) < 0.88
         lower = pipe.final_estimator_.lower_regressor_.models_[0][-1]

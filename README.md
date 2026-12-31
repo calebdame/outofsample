@@ -130,6 +130,24 @@ New rows use a general model tuned on all rows. Repeated IDs and groups stay tog
 
 The honest score is that of the whole procedure "search, then fit". If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
 
+## Repeated Folds
+
+The out-of-sample score of a row depends on how the rows were split. `OOSRepeated` fits a wrapper on several different splits and averages the scores. Every one of them comes from models that were trained without the row:
+
+```python
+from outofsample import OOSRepeated
+
+model = OOSRepeated(OOSCalibratedClassifier(RandomForestClassifier()), n_repeats=5, id_col="id", cv=5)
+model.fit(X, y)
+model.predict_proba(X)       # mean of 5 out-of-sample probabilities per row
+model.spread(X)              # their standard deviation
+model.cv_results_            # metrics of the average, and of every repeat
+```
+
+It works around every wrapper except `OOSTransformer`, and around `OOSPipeline`, `OOSSearch` and plain estimators. Intervals are combined through the median of their ends, prediction sets through a majority vote. In theory a majority of `1 - alpha` sets covers with at least `1 - 2 * alpha`; repeats on the same data agree so much that the coverage stays about `1 - alpha`.
+
+The cost is `n_repeats` times one wrapper, in fit, predict, memory and file size. New rows are scored by the general model of the first repeat, so it is fitted once only. The default everywhere else stays one split.
+
 ## Probability Calibration
 
 Cross-calibrated probability estimates. Both the base model and calibrator are fully out-of-sample:
@@ -149,13 +167,26 @@ calibrated_probs = model.predict_proba(X)
 | Method | Description |
 |---|---|
 | `"auto"` | The best of Platt, beta, isotonic and temperature by cross-validated Brier score. Chosen once and used in every fold (`best_calibration_method_`) |
-| `"platt"` (default) | Platt scaling on the log-odds, no penalty (2 params) |
-| `"beta"` | Beta calibration (3 params, captures asymmetry) |
+| `"beta"` (default) | Beta calibration (3 parameters, no penalty, also corrects asymmetric errors) |
+| `"platt"` | Platt scaling on the log-odds (2 parameters, no penalty) |
 | `"isotonic"` | Non-parametric, monotonic |
 | `"temperature"` | Divides the log-odds by one number. Cannot correct a score that is too high or too low on average |
 | `"venn-abers"` | Binary only. Also gives probability intervals with `predict_proba_interval` |
 
 Calibration strategies: `calibration_cv="cross"` (default) or `int` for CV sub-folds. `sample_weight` is used for the model and the calibrators.
+
+**Which method.** The default comes from a comparison on 22 public binary datasets with a random forest, gradient boosting and logistic regression, 6 seeds, 500 to 8,000 training rows, and versions of 8 of them with 1% positives (1,311 fits, scores on new rows). Difference to the uncalibrated model, negative is better, with a 95% interval over the datasets:
+
+| Method | Log loss | 500 rows | 1% positives | Brier score | Calibration error (ECE) | Clearly worse than no calibration |
+|---|---|---|---|---|---|---|
+| `"beta"` | **-0.028** [-0.035, -0.022] | **-0.035** | -0.017 | **-0.0033** | -0.017 | 1 of 219 cases |
+| `"venn-abers"` | -0.028 [-0.034, -0.022] | -0.034 | **-0.017** | -0.0029 | -0.016 | 4 |
+| `"platt"` | -0.027 [-0.034, -0.021] | -0.034 | -0.017 | -0.0030 | -0.015 | 1 |
+| `"auto"` | -0.027 [-0.033, -0.021] | -0.032 | -0.017 | -0.0033 | -0.018 | 8 |
+| `"temperature"` | -0.021 [-0.026, -0.017] | -0.028 | -0.008 | -0.0018 | -0.010 | 16 |
+| `"isotonic"` | -0.012 [-0.021, -0.004] | -0.008 | -0.015 | -0.0028 | **-0.019** | 54 |
+
+"Clearly worse" means a log loss more than 0.005 higher, for one dataset, size and model, averaged over the seeds. Beta calibration is the best or tied with the best at every size. Its one bad case is a logistic regression with 500 rows (0.0055 higher). Isotonic regression needs more rows: up to 1,000 rows its log loss was clearly worse in 30% to 50% of the cases, from 5,000 rows on in none.
 
 **Few positives.** Each fold has its own calibrator, because a calibrator must not see the rows it scores. These calibrators differ by chance, so calibration lowers the ranking of the training rows a little. What counts is the number of rows of the rarest class per calibrator:
 
@@ -203,7 +234,7 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 
 ### How far the coverage holds
 
-The interval of a new row is centered on the general model, and its width comes from the errors of the fold models. That is fair when a model trained on all rows errs about as much as one trained on `(K-1)/K` of them, which is the normal case. It fails when the number of rows is close to the number of features of a model without regularization: a linear regression with 100 rows and 100 features covers 66% of new rows at a target of 90%. More rows, regularization or more folds solve it.
+The interval of a new row is centered on the general model, and its width comes from the errors of the fold models. That is fair when a model trained on all rows errs about as much as one trained on `(K-1)/K` of them, which is the normal case. It fails when the number of rows is close to the number of features of a model without regularization: a linear regression with 100 rows and 100 features covers 66% of new rows at a target of 90%. More rows, regularization or `new_rows="average"` solve it (96% in this example).
 
 - `interval_method="cv_plus"` covers at least `1 - 2 * alpha` of new rows for any model and any number of rows (up to a small term that shrinks with the number of rows; Barber et al., 2021), and about `1 - alpha` in practice. It is slower, because each fold model predicts each new row.
 - Every method needs new rows that come from the same population as the training rows. No method covers drift.
@@ -256,6 +287,35 @@ model.coverage(X, y, alpha=0.05)          # any alpha at predict time, no refit
 | `allow_empty` | `False` (default) replaces an empty set with the most probable label |
 
 Both wrappers follow the package's routing: training IDs use the fold models that held them out and a conformal quantile from the other folds' scores; unseen IDs use the general models and the quantile of all scores. Both work as the final step of `OOSPipeline` and with `save_model` / `load_model`.
+
+## New rows: one model or the average
+
+By default a general model, trained on all rows, scores new rows. `new_rows="average"` uses the mean of the fold models instead and trains no general model:
+
+```python
+model = OOSClassifier(estimator, id_col="id", cv=5, new_rows="average")
+model.fit(X, y)
+model.predict_proba(X_new)               # mean of the five fold models
+
+model.set_params(new_rows="average")     # also possible after a fit with "global"
+```
+
+Which one is better depends on the estimator. This is the average compared with the general model on new rows, for 8 classification and 5 regression datasets from OpenML and scikit-learn, 5 folds and 3 seeds:
+
+| Estimator | ROC AUC | Log loss | R² | Better AUC / R² on |
+|---|---|---|---|---|
+| Gradient boosting | +0.003 | -0.013 | +0.006 | 6 of 8 / 5 of 5 datasets |
+| Random forest | +0.002 | -0.007 | 0.000 | 5 of 8 / 2 of 5 |
+| Linear model | +0.001 | -0.001 | -0.012 | 8 of 8 / 2 of 5 |
+| Neural network | -0.001 | +0.001 | -0.013 | 2 of 8 / 0 of 5 |
+| Single tree | +0.055 | -0.70 | +0.136 | 8 of 8 / 5 of 5 |
+
+(A higher AUC and R² and a lower log loss are better.) The average helps models that vary with their training rows. It hurts a little where 20% more rows matter more. After calibration, the average is slightly less calibrated (expected calibration error up to 0.006 higher for boosting and forests, 0.03 for a tree). `fit` takes 7 to 17% less time, and scoring new rows takes 3 to 5 times as long.
+
+- Calibrated wrappers calibrate the score of each fold model before they average.
+- Conformal intervals keep their width and are centered on the average. The coverage changed by at most 0.01 in this comparison, and rose by 0.04 for single trees. With `interval_method="cv_plus"`, `new_rows="average"` saves the general model, and the bound of `cv_plus` holds.
+- `OOSPipeline` and `OOSSearch` take `new_rows` too; without it they keep the setting of the wrapper inside.
+- `coef_` and `feature_importances_` need a general model. So do `OOSTransformer`, and the fit of `OOSSearch`, because the final parameters come from a search over all rows. `TimeFolds` refuses the average: its older fold models know only old data.
 
 ## Stacking
 
@@ -500,6 +560,7 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `OOSConformalClassifier` | Conformal prediction sets (LAC / APS / RAPS, class-conditional) |
 | `OOSPUClassifier` | Positive-unlabeled learning with uncertainty |
 | `OOSStackingClassifier` / `OOSStackingRegressor` | Leak-free stacking with nested cross-fitting |
+| `OOSRepeated` | Average of several fold splits, with the spread between them |
 | `OOSSearch` | Grid or random search inside every fold, with an honest score |
 | `OOSPipeline` | Chain preprocessing steps with an estimator or wrapper, all fitted inside each fold |
 | `SHAPWrapper` | SHAP explainability adapter |
@@ -529,10 +590,11 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `scoring` | str, list, dict, None | `None` | Metric names, or a dict of names / functions `f(y_true, y_pred)` |
 | `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs) or a metric name is unknown |
 | `n_jobs` | int or None | `None` | Number of models fitted at the same time, in threads (`-1`: all cores) |
+| `new_rows` | str | `"global"` | What scores rows with unseen IDs: `"global"` (a model trained on all rows) or `"average"` (mean of the fold models) |
 
 **Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, and float IDs too large to be exact. Pass `strict=False` to downgrade these to warnings.
 
-**Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (about 2.6 times faster on 30,000 rows with 4 threads). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
+**Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (on 20,000 rows, 5 folds took 19 s and not 59 s). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
 
 **Metrics.** `cv_results_` has accuracy, F1, precision, recall, log loss and, for binary targets, ROC AUC by default; R², MSE and MAE for regressors. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
 

@@ -12,6 +12,7 @@ import numpy as np
 # Pickles written by outofsample <= 1.1.0 refer to these names in this module
 from ._pipeline import OOSPipeline  # noqa: F401
 from ._splits import _FixedSplitter  # noqa: F401
+from ._time import TimeFolds
 
 
 def predict_oos(
@@ -85,6 +86,8 @@ def predict_oos(
         group_col=group_col,
         strict=strict,
         n_jobs=n_jobs,
+        # The model is discarded, so it needs no general model
+        new_rows="global" if isinstance(cv, TimeFolds) else "average",
     )
     wrapper.fit(X, y, ids=ids)
 

@@ -194,6 +194,9 @@ class OOSSearch(DelegatingWrapper):
         stratified: Stratified outer folds for classifiers.
         strict: See ``OOSClassifier``.
         n_jobs: Number of folds searched at the same time, in threads.
+        new_rows: ``"global"`` (one general model, the default of every wrapper)
+            or ``"average"`` (mean of the fold models) for unseen IDs. None keeps
+            the setting of the inner wrapper.
 
     Attributes:
         final_estimator_: The fitted inner wrapper.
@@ -234,6 +237,7 @@ class OOSSearch(DelegatingWrapper):
         stratified: bool = True,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str | None = None,
     ) -> None:
         self.estimator = estimator
         self.param_space = param_space
@@ -247,6 +251,7 @@ class OOSSearch(DelegatingWrapper):
         self.stratified = stratified
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
@@ -301,6 +306,11 @@ class OOSSearch(DelegatingWrapper):
         self.final_estimator_ = final
 
         base = _base_wrapper(final)
+        if base.general_model_ is None:
+            raise ValueError(
+                "OOSSearch needs new_rows='global' in fit: the parameters of the general model "
+                "come from a search over all rows. new_rows can be changed after the fit."
+            )
         self.best_params_ = base.general_model_.best_params_
         self.optimistic_score_ = base.general_model_.best_score_
         self.fold_params_ = [model.best_params_ for model in base.models_]

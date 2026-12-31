@@ -209,6 +209,8 @@ def _router(model: Any) -> tuple[Any, int | None]:
         number of fold models (None for bagging PU, which routes to
         out-of-bag models instead of folds).
     """
+    if hasattr(model, "repeats_"):  # OOSRepeated: every repeat knows the same IDs
+        return _router(model.repeats_[0])
     if hasattr(model, "meta_models_"):  # stacking (its final_estimator_ is the meta-model)
         return model, len(model.meta_models_)
     if hasattr(model, "final_estimator_"):  # OOSPipeline
@@ -273,4 +275,5 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     # Bagging has row numbers of the out-of-bag matrix, not folds
     bagging = n_folds is None
     folds = np.minimum(owner._bag_rows(rows), 0) if bagging else route_rows(owner, rows)
-    return routing_stats(folds, n_folds)
+    setting: Any = getattr(model, "new_rows", None) or getattr(owner, "new_rows", "global")
+    return routing_stats(folds, n_folds, setting)

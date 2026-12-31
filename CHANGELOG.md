@@ -16,7 +16,7 @@ The old names raise errors that say this.
 
 The sections below have the details.
 
-- Results change: probabilities of `OOSCalibratedClassifier` with `"platt"` (default) and `"beta"`, scores of `OOSPipeline`, prior and scores of `OOSPUClassifier`, sets of `OOSConformalClassifier`, and predictions for new rows of a known group
+- Results change: probabilities of `OOSCalibratedClassifier` with `"platt"` and `"beta"`, and with the default, which is `"beta"` now, scores of `OOSPipeline`, prior and scores of `OOSPUClassifier`, sets of `OOSConformalClassifier`, and predictions for new rows of a known group
 - `get_oos_predictions()` returns a DataFrame in the order of the training data, not a dict
 - `id_col=None` recognizes training rows by their content, not by their position
 - With `group_col`, `X` needs the group column at prediction time if it has new rows
@@ -33,6 +33,8 @@ The sections below have the details.
 - Metric names `average_precision`, `neg_brier_score` and `neg_root_mean_squared_error`
 - `conditional_coverage(by=...)` accepts a column of `X` that is not a feature of the model, or an array with one value per row
 - `suspicious_rows(model, X, y)` ranks rows by how strongly their label disagrees with the model that never saw them: likely label errors (confident learning, with a flag, a suggested label and a p-value per row) and outlying regression targets (out-of-sample residual scaled by the local difficulty). Works with every fitted classifier wrapper that has `predict_proba` and every regressor wrapper. The defaults are measured on public data with corrupted labels; see `docs/suspicious-rows.md`, also for the cases where it does not work
+- `new_rows="average"` in every wrapper with predictions, `OOSPipeline` and `OOSSearch`: new rows get the mean of the fold models, and no general model is trained. The default stays `"global"`. `predict_oos` uses it and saves one fit. The README compares both on 13 public datasets. `routing_report` and `last_routing_` have the new entry `new_rows`
+- `OOSRepeated`: fits any wrapper on several different splits and averages the out-of-sample scores of each row. `spread` gives their standard deviation. Intervals use the median of the ends, prediction sets a majority vote
 
 ### Fixed
 
@@ -71,7 +73,8 @@ The sections below have the details.
 - `id_to_fold_` and `group_to_fold_` hold `datetime.datetime` keys for every kind of date or datetime ID (UTC when time-zone-aware)
 - With `id_col=None` a training row is recognized by its content, in any order, subset or container; everything else is a new row. Before, the row position was the ID, so reordered rows silently got in-sample predictions and new rows counted as training rows. Rows with identical features share a fold. Models saved by 1.1.0 keep their positions and refuse another number of rows
 - New rows of a known group are scored by the fold model (calibrator, margin, stacking path, bags) that held the group out, in every wrapper. If `X` has no `group_col` and some IDs are new, prediction raises under `strict=True`. They went to the general model, which was trained on their group (accuracy 1.0 on noise with near-identical rows per group). `routing_report` and `last_routing_` count them as `n_seen`. Prediction groups of another type than the training groups raise under `strict=True`
-- Platt scaling, the default of `OOSCalibratedClassifier`, is fitted on the log-odds of the score and without a penalty, with Platt's smoothed targets; `"beta"` has no penalty either and is always monotonic. The penalty shrank probabilities towards the base rate: for an event with a rate of 0.8% the top 1% of the rows got 0.8% instead of 9%. **All probabilities from these two methods change.** Models saved by 1.1.0 keep their calibrators
+- `OOSCalibratedClassifier` uses `calibration_method="beta"` by default (was `"platt"`). On 22 public datasets, 3 kinds of models and 500 to 8,000 rows it had the lowest log loss at every size, together with Venn-ABERS, and made the log loss clearly worse than no calibration in only 1 of 219 cases. The table is in the README
+- Platt scaling (`"platt"`) is fitted on the log-odds of the score and without a penalty, with Platt's smoothed targets; `"beta"` has no penalty either and is always monotonic. The penalty shrank probabilities towards the base rate: for an event with a rate of 0.8% the top 1% of the rows got 0.8% instead of 9%. **All probabilities from these two methods change.** Models saved by 1.1.0 keep their calibrators
 - `predict_proba` and `decision_function` exist only if the wrapped estimator has them, as in scikit-learn. `scoring="roc_auc"` gave NaN for estimators without `decision_function`, and scikit-learn's `StackingClassifier` could not use `OOSClassifier(LinearSVC())`
 - `OOSPipeline` is a scikit-learn estimator: `get_params`, `set_params` (`lr__C=...`), `clone`, `GridSearchCV` and `cross_val_score` work. Its methods exist only if the final step has them. `OOSPUClassifier` and the stacking wrappers can be the final step
 - `cv` accepts NumPy integers and a list of `(train_idx, test_idx)` pairs in every wrapper. Generators and other invalid values raise a clear error
@@ -86,7 +89,24 @@ The sections below have the details.
 - `OOSConformalClassifier` scores a label with the probability ranked above it, without its own probability, when `randomized=False` (APS and RAPS). Coverage stays guaranteed and the sets get much smaller for confident models: a label with probability 1 used to have the worst possible score, so random forests got sets of nearly all classes
 - `scoring="log_loss"` reports the log loss itself, not its negative (use `"neg_log_loss"` for that)
 - With explicit `ids=`, a column named `id_col` in `X` is dropped and not used as a feature
-- Faster, with the same results: Venn-ABERS prediction (a lookup table built in `fit`; 1 million rows took 20 s and take 0.3 s), CV+ intervals (a search over sorted residuals), `coverage_curve` (the models predict once for all alphas), nested stacking (half as many inner fits), sub-fold routing, checks of string IDs, and precision, recall and F1. Calibrated and conformal models with integer `calibration_cv`/`conformal_cv` are smaller on disk. Files from 1.1.0 can still be read
+- Faster, with the same results. Best of three runs of 1.1.0 and this version on the same machine (8 cores, scikit-learn models that take little time themselves, 1 million rows and 20 features if not noted):
+
+  | Task | 1.1.0 | Now |
+  |---|---|---|
+  | Venn-ABERS, predict 1 million rows | 39 s | 1.2 s |
+  | Venn-ABERS, predict one row | 1.6 s | 0.001 s |
+  | Venn-ABERS, fit (builds a lookup table now) | 8.3 s | 12.4 s |
+  | CV+ intervals for 500 new rows | 23 s | 0.05 s |
+  | `coverage_curve` (the models predict once for all alphas) | 6.4 s | 3.0 s |
+  | Stacking with 5 folds, fit on 100,000 rows (half as many inner fits) | 32 s | 21 s |
+  | `calibration_cv=5`, save | 15.5 s | 2.6 s |
+  | `calibration_cv=5`, load | 5.6 s | 1.7 s |
+  | `calibration_cv=5`, size on disk | 46 MB | 16 MB |
+  | `OOSClassifier`, fit with integer IDs | 11.4 s | 6.5 s |
+  | `OOSClassifier`, predict training rows with integer IDs | 0.9 s | 0.6 s |
+  | `OOSClassifier`, predict training rows with string IDs (more checks) | 1.0 s | 1.4 s |
+
+  Models saved by 1.1.0 can still be read
 - A splitter that breaks the out-of-sample guarantee is refused before any model is trained, not after
 - `OOSPUClassifier` estimates the labeling propensity `c_` and the class prior `prior_` with a new default, `c_estimator="top"`: the largest labeled share among the best-scored rows of the out-of-sample ranking (one standard error taken off, regions of 30 rows or more), on the scores of the base model before calibration. The former default `"e1"` (mean calibrated score of the labeled positives) is `c` times the average of `P(y=1|x)` over the positives, so with overlapping classes the prior came out about twice too large: 0.49 for a true 0.24 on adult, 0.31 for 0.12 on bank (mean absolute error 0.23 on seven public datasets, 0.08 now; 0.27 and 0.12 on a study of 3852 problems from 19 datasets). `"e1"`, `"e3"`, `"quantile"` and `"auto"` (which picks among these three) are still available and unchanged. `prior_` is the largest prior the data allow: it is right when some region holds only positives and too large otherwise, which PU data cannot show; see "How far to trust `prior_` and `c_`" in the README for the measured errors
 - `c_ci_` and `prior_ci_` of the new estimator are analytic (Wilson bounds) instead of a bootstrap: the upper end of `prior_ci_` holds whenever labels are selected at random, the lower end assumes a region with only positives. The bootstrap interval of `"e1"` contained the true prior in 4% of the study problems, the new one in 90% to 95% with a pure positive region and in 78% overall. `pu_validation_["c_region"]` reports the top region the estimate rests on, and a `UserWarning` is raised when the prior is poorly determined (interval wider than 0.3 or reaching 1)

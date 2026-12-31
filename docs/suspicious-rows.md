@@ -34,7 +34,7 @@ The table has one line per row of `X`, most suspicious first. The index is the r
 
 A model that trained on a row has learnt its label, right or wrong. A random forest gives its own training labels a probability near 1, so in-sample scores find nothing. Every score here comes from a model that did not see the row: the fold model that held the row out for training rows, the general model for rows with unknown IDs.
 
-The function takes any fitted wrapper with `predict_proba` (`OOSClassifier`, `OOSCalibratedClassifier`, `OOSConformalClassifier`, `OOSStackingClassifier`, `OOSPipeline`) or any regressor wrapper. It only calls the public prediction methods, so `group_col`, repeated IDs and loaded models work as they do for prediction.
+The function takes any fitted wrapper with `predict_proba` (`OOSClassifier`, `OOSCalibratedClassifier`, `OOSConformalClassifier`, `OOSStackingClassifier`, `OOSPipeline`, `OOSSearch`, `OOSRepeated`) or any regressor wrapper. It only calls the public prediction methods, so `group_col`, repeated IDs and loaded models work as they do for prediction.
 
 ## Method
 

@@ -226,6 +226,9 @@ class OOSConformalRegressor(
         verbose: Verbosity level.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         scoring: Metrics to compute on OOS folds.
         alpha: Miscoverage rate. Default 0.1 gives 90% prediction intervals.
         conformal_cv: Calibration strategy for residual quantiles:
@@ -276,6 +279,7 @@ class OOSConformalRegressor(
         mondrian_bins: int = 10,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         """Initialize the conformal regressor.
 
@@ -350,6 +354,7 @@ class OOSConformalRegressor(
         self.mondrian_bins = mondrian_bins
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_regressor_") and self.oos_regressor_.__sklearn_is_fitted__()
@@ -478,6 +483,7 @@ class OOSConformalRegressor(
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         self.oos_regressor_.fit(X_inner, y_arr, ids=ids, **fit_params)
 
@@ -573,6 +579,17 @@ class OOSConformalRegressor(
             self._fit_mondrian_bins(bin_var[all_oos_indices], abs_residuals, fold_indices, n_folds)
 
         return self
+
+    def _pass_on_new_rows(self) -> None:
+        """Let the fitted models follow a change of ``new_rows``."""
+        self.oos_regressor_.new_rows = self.new_rows
+        for name in (
+            "residual_predictor_",
+            "residual_predictor_upper_",
+            "residual_predictor_lower_",
+        ):
+            if hasattr(self, name):
+                getattr(self, name).new_rows = self.new_rows
 
     def _forward(self) -> bool:
         """True if calibration sets may only hold earlier rows."""
@@ -716,6 +733,7 @@ class OOSConformalRegressor(
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         predictor.fit(X, residual_target, ids=ids)
         setattr(self, attr_name, predictor)
@@ -879,6 +897,7 @@ class OOSConformalRegressor(
             Point predictions of shape ``(n_samples,)``.
         """
         check_is_fitted(self)
+        self._pass_on_new_rows()
         return self.oos_regressor_.predict(self._strip_mondrian_col(X), ids=ids)
 
     def predict_interval(
@@ -905,6 +924,7 @@ class OOSConformalRegressor(
     def _interval_parts(self, X: Any, ids: Any | None) -> dict[str, Any]:
         """Everything ``predict_interval`` needs that does not depend on alpha."""
         X_inner = self._strip_mondrian_col(X)
+        self._pass_on_new_rows()
         parts: dict[str, Any] = {"point": self.oos_regressor_.predict(X_inner, ids=ids)}
         rows = predict_rows(self.oos_regressor_, X_inner, ids, check=False)
         parts["rows"] = rows

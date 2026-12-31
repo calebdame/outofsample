@@ -27,6 +27,7 @@ class DelegatingWrapper(BaseEstimator):
     """Base of wrappers whose fitted state is one inner wrapper, ``final_estimator_``."""
 
     final_estimator_: Any
+    new_rows: str | None
 
     def _wrapped(self) -> Any:
         """The estimator or wrapper that decides which methods exist."""
@@ -82,6 +83,8 @@ class DelegatingWrapper(BaseEstimator):
         """Call a method of the inner wrapper, which routes the rows."""
         check_is_fitted(self)
         frame, id_array = self._inner_input(X, ids)
+        if self.new_rows is not None:
+            self.final_estimator_.new_rows = self.new_rows
         return getattr(self.final_estimator_, method)(frame, *args, ids=id_array, **kwargs)
 
     def predict(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
@@ -206,6 +209,8 @@ def shared_parameters(outer: Any) -> dict[str, Any]:
     }
     if outer.n_jobs is not None:
         shared["n_jobs"] = outer.n_jobs
+    if outer.new_rows is not None:
+        shared["new_rows"] = outer.new_rows
     return shared
 
 
