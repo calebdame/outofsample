@@ -71,6 +71,7 @@ class TestRoutingStats:
     def test_counts(self):
         stats = routing_stats(np.array([-1, 0, 0, 2, -1, -1]), 3)
         assert stats == {
+            "n_unscored": 0,
             "n_rows": 6,
             "n_seen": 3,
             "n_general": 3,

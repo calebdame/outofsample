@@ -56,7 +56,8 @@ def coverage_curve(
         if not 0 < a < 1:
             raise ValueError(f"alpha must be in (0, 1), got {a}")
         intervals = model._interval_from_parts(parts, a)
-        covered = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
+        intervals = intervals[scored := ~np.isnan(intervals[:, 0])]
+        covered = (y_arr[scored] >= intervals[:, 0]) & (y_arr[scored] <= intervals[:, 1])
         rows.append(
             {
                 "alpha": a,
@@ -110,6 +111,8 @@ def conditional_coverage(
     covered = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
     widths = intervals[:, 1] - intervals[:, 0]
     values = _resolve_by(model, X, ids, by)
+    scored = ~np.isnan(widths)  # rows without an interval (time folds)
+    covered, widths, values = covered[scored], widths[scored], values[scored]
 
     if values.dtype.kind in ("O", "U", "S"):
         values = values.astype(str)

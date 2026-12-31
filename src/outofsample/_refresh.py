@@ -289,6 +289,11 @@ def _refresh(
     """Refresh ``est`` in place; a failure leaves it half updated."""
     if strategy not in STRATEGIES:
         raise ValueError(f"strategy must be one of {STRATEGIES}, got {strategy!r}")
+    if hasattr(est, "_time_plan_"):
+        raise ValueError(
+            "refresh does not support cv=TimeFolds(...): new rows move the time blocks. "
+            "Call fit instead."
+        )
     if not getattr(est, "_oos_complete_", False):
         raise ValueError(
             "refresh needs a model fitted with outofsample >= 1.1 whose folds held every "

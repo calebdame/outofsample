@@ -7,11 +7,14 @@ once and uses boolean masks for efficient batched prediction.
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from scipy import sparse
+
+from ._time import UNSCORED
 
 
 def align_proba(probs: np.ndarray, model_classes: np.ndarray, classes: np.ndarray) -> np.ndarray:
@@ -80,27 +83,30 @@ def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, An
 
     Args:
         fold_indices: Fold index per row, ``-1`` for rows routed to the
-            general model (IDs not seen during training).
+            general model (IDs not seen during training) and ``-2`` for rows
+            without a score (the first block of ``TimeFolds``).
         n_folds: Number of fold models, or None when the backend has no
             per-fold routing (bagging); ``fold_counts`` is then empty.
 
     Returns:
         Dict with ``n_rows``, ``n_seen`` (rows routed to a held-out model),
-        ``n_general`` (rows routed to the general model), ``share_general``
+        ``n_general`` (rows routed to the general model), ``n_unscored``, ``share_general``
         (``n_general / n_rows``) and ``fold_counts`` (``{fold: n_rows}``
         for every fold, including empty ones).
     """
     fold_indices = np.asarray(fold_indices, dtype=np.int64)
     n_rows = len(fold_indices)
-    n_general = int(np.count_nonzero(fold_indices < 0))
+    n_general = int(np.count_nonzero(fold_indices == -1))
+    n_unscored = int(np.count_nonzero(fold_indices == UNSCORED))
     fold_counts: dict[int, int] = {}
     if n_folds is not None:
         counts = np.bincount(fold_indices[fold_indices >= 0], minlength=n_folds)
         fold_counts = {int(k): int(c) for k, c in enumerate(counts)}
     return {
         "n_rows": n_rows,
-        "n_seen": n_rows - n_general,
+        "n_seen": n_rows - n_general - n_unscored,
         "n_general": n_general,
+        "n_unscored": n_unscored,
         "share_general": n_general / n_rows if n_rows else 0.0,
         "fold_counts": fold_counts,
     }
@@ -111,11 +117,12 @@ def assemble(n_samples: int, parts: list[tuple[Any, np.ndarray]]) -> np.ndarray:
 
     Args:
         n_samples: Number of rows.
-        parts: ``(rows, output)`` pairs, ``rows`` being a mask or row numbers.
+        parts: ``(rows, output)`` pairs, ``rows`` being row numbers or a slice.
 
     Returns:
         Array whose dtype can hold every output: string labels differ in
-        length when a model does not know the longest class.
+        length when a model does not know the longest class. Rows in no part
+        are NaN, for which integers become floats and strings objects.
     """
     first = parts[0][1]
     shapes = {out.shape[1:] for _rows, out in parts}
@@ -126,10 +133,44 @@ def assemble(n_samples: int, parts: list[tuple[Any, np.ndarray]]) -> np.ndarray:
             "category is missing from a fold. Fix the columns (e.g. OneHotEncoder(categories="
             "...)), or use OOSPipeline, which fits transformer and model together."
         )
-    result = np.empty((n_samples, *first.shape[1:]), np.result_type(*(o.dtype for _, o in parts)))
+    dtype = np.result_type(*(out.dtype for _rows, out in parts))
+    covered = np.zeros(n_samples, dtype=bool)
+    for rows, _out in parts:
+        covered[rows] = True
+    if covered.all():
+        result = np.empty((n_samples, *first.shape[1:]), dtype)
+    else:
+        dtype = np.result_type(dtype, np.float32) if dtype.kind in "biuf" else np.dtype(object)
+        result = np.full((n_samples, *first.shape[1:]), np.nan, dtype)
     for rows, out in parts:
         result[rows] = out
     return result
+
+
+def pick_labels(classes: np.ndarray, probs: np.ndarray) -> np.ndarray:
+    """Most probable label of every row, NaN for rows without probabilities."""
+    scored = np.flatnonzero(~np.isnan(probs).any(axis=1))
+    if len(scored) == 0:
+        return np.full(len(probs), np.nan)
+    return assemble(len(probs), [(scored, classes[np.argmax(probs[scored], axis=1)])])
+
+
+def drop_unscored(
+    predictions: np.ndarray, y: Any, sample_weight: Any | None
+) -> tuple[np.ndarray, np.ndarray, Any | None]:
+    """``(y, predictions, sample_weight)`` of the rows that have a prediction."""
+    y = np.asarray(y)
+    missing = pd.isna(predictions)
+    if missing.ndim > 1:
+        missing = missing.any(axis=1)
+    if not missing.any():
+        return y, predictions, sample_weight
+    keep = ~missing
+    predictions = predictions[keep]
+    if predictions.dtype == object or y.dtype.kind in "biu":
+        predictions = predictions.astype(y.dtype)
+    weight = None if sample_weight is None else np.asarray(sample_weight)[keep]
+    return y[keep], predictions, weight
 
 
 def dispatch_predict(
@@ -168,12 +209,28 @@ def dispatch_predict(
     X_arr = np.asarray(X_features) if not is_df else None
     n_samples = len(X_features)
     unique_folds = np.unique(fold_indices)
+    unscored = fold_indices == UNSCORED
+    if unscored.any():
+        warnings.warn(
+            f"{int(unscored.sum())} of {n_samples} rows are from the start of the training "
+            "period, for which no model trained on earlier data exists. Their predictions "
+            "are NaN.",
+            UserWarning,
+            stacklevel=4,
+        )
+        unique_folds = unique_folds[unique_folds != UNSCORED]
+    # Nothing to score: one row through the general model gives the output format
+    probe = len(unique_folds) == 0 and n_samples > 0
+    if probe:
+        unique_folds = np.array([-1])
 
     parts: list[tuple[Any, Any]] = []
     for fold in unique_folds:
         # One model for all rows (e.g. only new IDs): no copies
-        single = len(unique_folds) == 1
-        mask = slice(None) if single else np.flatnonzero(fold_indices == fold)
+        single = len(unique_folds) == 1 and not unscored.any()
+        mask: Any = slice(None) if single else np.flatnonzero(fold_indices == fold)
+        if probe:
+            mask = slice(0, 1)
         model = general_model if fold == -1 else models[fold]
         if isinstance(X_features, pd.DataFrame):
             # Preserve DataFrame type to avoid feature name warnings
@@ -190,6 +247,10 @@ def dispatch_predict(
         sub_result = align_output(sub_result, method, model, classes)
         if method == "transform":
             sub_result = np.asarray(sub_result)  # set_output("pandas") gives frames
+        if probe:
+            is_list = isinstance(sub_result, list)
+            sub_result = [out[:0] for out in sub_result] if is_list else sub_result[:0]
+            mask = slice(0, 0)
         parts.append((mask, sub_result))
 
     if not parts:

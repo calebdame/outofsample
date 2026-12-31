@@ -21,8 +21,9 @@ from sklearn.utils.validation import check_is_fitted
 from ._estimators import OOSClassifier
 from ._intervals import cross_conformal_quantiles
 from ._refresh import stable_uniforms
-from ._rows import predict_rows
+from ._rows import predict_rows, with_general
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
+from ._time import TimeFolds
 from ._validation import reset_fitted_state, validate_target
 
 _METHODS = ("lac", "aps", "raps")
@@ -135,6 +136,8 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         >>> sets = model.predict_set(X)          # (n, n_classes) booleans
         >>> labels = model.predict_set(X, return_labels=True)
     """
+
+    _supports_time_folds = True
 
     def __init__(
         self,
@@ -283,6 +286,10 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
                 "which conformal prediction sets require"
             )
 
+        if self._forward():
+            # The first fold has no earlier scores
+            self.oos_classifier_._time_plan_["first_scored"] = 1
+
         self.classes_ = self.oos_classifier_.classes_
         self.n_features_in_ = self.oos_classifier_.n_features_in_
         if hasattr(self.oos_classifier_, "feature_names_in_"):
@@ -301,9 +308,9 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         self._score_fold_indices_ = oos["fold_indices"]
 
         self.quantiles_, self.general_quantile_ = self._thresholds(self.alpha)
-        if not (
-            np.all(np.isfinite(self.quantiles_)) and np.all(np.isfinite(self.general_quantile_))
-        ):
+        first = int(self._forward())  # the first time fold has no threshold
+        thresholds = (self.quantiles_[first:], self.general_quantile_)
+        if not all(np.all(np.isfinite(t)) for t in thresholds):
             warnings.warn(
                 "Some conformal calibration sets have fewer than 1/alpha - 1 = "
                 f"{1 / self.alpha - 1:.0f} scores (per class with mondrian='class'); "
@@ -313,20 +320,24 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             )
         return self
 
+    def _forward(self) -> bool:
+        """True if calibration sets may only hold earlier rows."""
+        return isinstance(self.cv, TimeFolds)
+
     def _thresholds(self, alpha: float) -> tuple[np.ndarray, Any]:
         """Per-fold and general thresholds at ``alpha`` (per class for Mondrian)."""
         scores = self.conformal_scores_
         folds = self._score_fold_indices_
         n_folds = len(self.oos_classifier_.models_)
         if self.mondrian is None:
-            return cross_conformal_quantiles(scores, folds, n_folds, alpha)
+            return cross_conformal_quantiles(scores, folds, n_folds, alpha, forward=self._forward())
         n_classes = len(self.classes_)
         per_fold = np.empty((n_folds, n_classes))
         general = np.empty(n_classes)
         for c in range(n_classes):
             in_class = self._score_labels_ == c
             per_fold[:, c], general[c] = cross_conformal_quantiles(
-                scores[in_class], folds[in_class], n_folds, alpha
+                scores[in_class], folds[in_class], n_folds, alpha, forward=self._forward()
             )
         return per_fold, general
 
@@ -365,13 +376,11 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         else:
             per_fold, general = self._thresholds(alpha)
         folds = self.oos_classifier_._route(X, ids)
-        # The last entry of the table is the general threshold (fold -1)
+        thresholds = with_general(per_fold, general)[folds]
         if self.mondrian is None:
-            thresholds = np.append(np.asarray(per_fold, dtype=float), general)[folds][:, None]
-        else:
-            table = np.vstack([per_fold, np.asarray(general, dtype=float)[None, :]])
-            thresholds = table[folds]
-        sets = scores <= thresholds
+            thresholds = thresholds[:, None]
+        # Rows without a score (time folds): nothing is known, so every label
+        sets = (scores <= thresholds) | np.isnan(probs)
 
         if not self.allow_empty:
             empty = ~sets.any(axis=1)
@@ -428,7 +437,8 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         )
         covered = np.zeros(len(y_arr), dtype=bool)
         covered[known] = sets[np.flatnonzero(known), idx[known]]
-        return float(covered.mean())
+        scored = ~np.isnan(self.oos_classifier_.predict_proba(X, ids=ids)).any(axis=1)
+        return float(covered[scored].mean())
 
     def set_size(self, X: Any, *, ids: Any | None = None, alpha: float | None = None) -> np.ndarray:
         """Number of labels in each row's prediction set.

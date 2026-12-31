@@ -17,10 +17,11 @@ from sklearn.base import BaseEstimator, MetaEstimatorMixin, RegressorMixin, clon
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSRegressor, _OOSBase
-from ._intervals import cross_conformal_quantiles
-from ._rows import fit_rows
+from ._intervals import cross_conformal_quantiles, interval_coverage
+from ._rows import fit_rows, with_general
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
-from ._splits import _FixedSplitter, list_splits
+from ._splits import _FixedSplitter
+from ._time import TimeFolds
 from ._validation import reset_fitted_state, validate_target
 
 
@@ -157,6 +158,8 @@ class OOSConformalQuantileRegressor(
         >>> intervals = model.predict_interval(X)  # (n, 2): [lower, upper]
     """
 
+    _supports_time_folds = True
+
     def __init__(
         self,
         estimator: Any = None,
@@ -277,23 +280,22 @@ class OOSConformalQuantileRegressor(
         lower_est, upper_est = self._quantile_estimators()
 
         # Resolve the folds once so both quantile models share them exactly
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        rows = fit_rows(self, X, ids)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
-        temp = _OOSBase(
-            estimator=lower_est,
-            cv=self.cv,
-            random_state=self.random_state,
-            group_col=self.group_col,
-            strict=self.strict,
-            n_jobs=self.n_jobs,
-        )
-        splitter, split_groups = temp._get_splitter(X_features, y_arr, id_array, groups)
-        splits = list_splits(splitter, X_features, y_arr, split_groups)
-        fixed_cv = _FixedSplitter(splits)
+        fold_cv: Any = self.cv  # TimeFolds gives both models the same folds
+        if not self._forward():
+            temp = _OOSBase(
+                estimator=lower_est,
+                cv=self.cv,
+                random_state=self.random_state,
+                group_col=self.group_col,
+                strict=self.strict,
+            )
+            fold_cv = _FixedSplitter(temp._make_splits(rows, y_arr))
 
         common: dict[str, Any] = {
             "id_col": self.id_col,
-            "cv": fixed_cv,
+            "cv": fold_cv,
             "random_state": self.random_state,
             "verbose": self.verbose,
             "scoring": self.scoring,
@@ -305,6 +307,11 @@ class OOSConformalQuantileRegressor(
         self.lower_regressor_.fit(X, y_arr, ids=ids, **fit_params)
         self.upper_regressor_ = OOSRegressor(estimator=upper_est, **common)
         self.upper_regressor_.fit(X, y_arr, ids=ids, **fit_params)
+
+        if self._forward():
+            # The first fold has no earlier scores
+            for model in (self.lower_regressor_, self.upper_regressor_):
+                model._time_plan_["first_scored"] = 1
 
         self.n_features_in_ = self.lower_regressor_.n_features_in_
         if hasattr(self.lower_regressor_, "feature_names_in_"):
@@ -328,7 +335,8 @@ class OOSConformalQuantileRegressor(
         else:
             (self.lower_quantiles_, self.general_lower_quantile_) = margins[0]
             (self.upper_quantiles_, self.general_upper_quantile_) = margins[1]
-        finite = all(np.all(np.isfinite(q)) and np.isfinite(g) for q, g in margins)
+        first = int(self._forward())
+        finite = all(np.all(np.isfinite(q[first:])) and np.isfinite(g) for q, g in margins)
         if not finite:
             warnings.warn(
                 "Some conformal calibration sets have too few scores for a finite "
@@ -339,16 +347,28 @@ class OOSConformalQuantileRegressor(
             )
         return self
 
+    def _forward(self) -> bool:
+        """True if calibration sets may only hold earlier rows."""
+        return isinstance(self.cv, TimeFolds)
+
     def _fold_margins(self, alpha: float) -> list[tuple[np.ndarray, float]]:
         """Per-fold and general margins: one pair (symmetric) or lower/upper pairs."""
         folds = self._score_fold_indices_
         n_folds = len(self.lower_regressor_.models_)
         if self.symmetric:
             assert self.conformal_scores_ is not None
-            return [cross_conformal_quantiles(self.conformal_scores_, folds, n_folds, alpha)]
+            return [
+                cross_conformal_quantiles(
+                    self.conformal_scores_, folds, n_folds, alpha, forward=self._forward()
+                )
+            ]
         return [
-            cross_conformal_quantiles(self.lower_scores_, folds, n_folds, alpha / 2),
-            cross_conformal_quantiles(self.upper_scores_, folds, n_folds, alpha / 2),
+            cross_conformal_quantiles(
+                self.lower_scores_, folds, n_folds, alpha / 2, forward=self._forward()
+            ),
+            cross_conformal_quantiles(
+                self.upper_scores_, folds, n_folds, alpha / 2, forward=self._forward()
+            ),
         ]
 
     def predict_interval(
@@ -385,8 +405,7 @@ class OOSConformalQuantileRegressor(
         folds = self.lower_regressor_._route(X, ids)
 
         def _route(per_fold: np.ndarray, general: float) -> np.ndarray:
-            table = np.append(np.asarray(per_fold, dtype=float), general)
-            return table[folds]  # fold -1 indexes the appended general margin
+            return with_general(per_fold, general)[folds]
 
         m_lo = _route(*margins[0])
         m_hi = m_lo if self.symmetric else _route(*margins[1])
@@ -412,6 +431,7 @@ class OOSConformalQuantileRegressor(
         """
         with np.errstate(invalid="ignore"):
             middle = self.predict_interval(X, ids=ids).mean(axis=1)
+        # Rows without a score are NaN in the quantile models, too
         unbounded = ~np.isfinite(middle)
         if unbounded.any():
             # Infinite margins have no midpoint: use the quantile models' own
@@ -436,7 +456,7 @@ class OOSConformalQuantileRegressor(
         """
         intervals = self.predict_interval(X, ids=ids, alpha=alpha)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
-        return float(np.mean((y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])))
+        return interval_coverage(y_arr, intervals)
 
     def interval_width(
         self, X: Any, *, ids: Any | None = None, alpha: float | None = None
