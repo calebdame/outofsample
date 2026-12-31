@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-31)
 
 This release changes results and some interfaces. Read the next two lists before you upgrade.
 
