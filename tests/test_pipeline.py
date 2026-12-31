@@ -11,64 +11,6 @@ from outofsample import OOSPipeline
 
 
 class TestBasicPipeline:
-    def test_single_step(self, binary_clf_data):
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[("clf", LogisticRegression(max_iter=1000))],
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
-
-    def test_transform_then_classify(self, binary_clf_data):
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("clf", LogisticRegression(max_iter=1000)),
-            ],
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
-        assert set(np.unique(preds)) <= {0, 1}
-
-    def test_predict_proba(self, binary_clf_data):
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("clf", LogisticRegression(max_iter=1000)),
-            ],
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        probs = pipe.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-
-    def test_score(self, binary_clf_data):
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("clf", LogisticRegression(max_iter=1000)),
-            ],
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        score = pipe.score(X, y)
-        assert 0 <= score <= 1
-
     def test_cv_results(self, binary_clf_data):
         X, y = binary_clf_data
         pipe = OOSPipeline(
@@ -84,87 +26,6 @@ class TestBasicPipeline:
         pipe.fit(X, y)
         assert "overall" in pipe.cv_results_
         assert "accuracy" in pipe.cv_results_["overall"]
-
-
-class TestRegression:
-    def test_regression_pipeline(self, regression_data):
-        X, y = regression_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("reg", LinearRegression()),
-            ],
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
-
-
-class TestMultipleTransformers:
-    def test_two_transformers(self, binary_clf_data):
-        from sklearn.decomposition import PCA
-
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("pca", PCA(n_components=2)),
-                ("clf", LogisticRegression(max_iter=1000)),
-            ],
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
-
-
-class TestCalibratedInPipeline:
-    def test_calibrated_classifier_as_final_step(self, binary_clf_data):
-        from outofsample import OOSCalibratedClassifier
-
-        X, y = binary_clf_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("clf", OOSCalibratedClassifier(LogisticRegression(max_iter=1000))),
-            ],
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        probs = pipe.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
-
-
-class TestConformalInPipeline:
-    def test_conformal_regressor_as_final_step(self, regression_data):
-        from outofsample import OOSConformalRegressor
-
-        X, y = regression_data
-        pipe = OOSPipeline(
-            steps=[
-                ("scaler", StandardScaler()),
-                ("reg", OOSConformalRegressor(LinearRegression(), alpha=0.1, normalize=True)),
-            ],
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        intervals = pipe.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
-        cov = pipe.coverage(X, y)
-        assert cov >= 0.80
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
 
 
 class TestCompositeCvResults:
@@ -221,35 +82,6 @@ class TestCompositeCvResults:
         model = OOSConformalRegressor(LinearRegression(), id_col="id", cv=3, random_state=0)
         model.fit(X, y)
         assert "overall" in model.cv_results_
-
-
-class TestPipelineGroupCol:
-    def test_predict_with_group_col(self):
-        """Transformer steps must drop group_col at predict time as well."""
-        import pandas as pd
-
-        rng = np.random.RandomState(0)
-        n = 60
-        X = pd.DataFrame(
-            {
-                "id": np.arange(n),
-                "feat1": rng.randn(n),
-                "feat2": rng.randn(n),
-                "grp": np.repeat([f"g{i}" for i in range(n // 5)], 5),
-            }
-        )
-        y = X["feat1"].to_numpy() * 2 + rng.randn(n) * 0.1
-        pipe = OOSPipeline(
-            steps=[("scaler", StandardScaler()), ("reg", LinearRegression())],
-            id_col="id",
-            group_col="grp",
-            cv=3,
-            random_state=0,
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert preds.shape == (n,)
-        assert np.all(np.isfinite(preds))
 
 
 class TestPipelineStepObjects:

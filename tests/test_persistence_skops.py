@@ -235,6 +235,7 @@ def _scalar(value):
 class TestThirdPartyModels:
     """skops stores boosting libraries' models, but their types need trust."""
 
+    @pytest.mark.extras
     @pytest.mark.parametrize(
         ("module", "factory"),
         [

@@ -281,6 +281,7 @@ def is_composite(estimator: Any) -> bool:
     from ._intervals import OOSConformalRegressor
     from ._pu import OOSPUClassifier
     from ._stacking import _OOSStackingBase
+    from ._threshold import OOSThresholdClassifier
 
     composites = (
         OOSCalibratedClassifier,
@@ -288,6 +289,7 @@ def is_composite(estimator: Any) -> bool:
         OOSConformalQuantileRegressor,
         OOSConformalClassifier,
         OOSPUClassifier,
+        OOSThresholdClassifier,
         _OOSStackingBase,
     )
     return isinstance(estimator, composites)

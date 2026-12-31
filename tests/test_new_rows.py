@@ -1,5 +1,7 @@
 """``new_rows``: one global model, or the average of the fold models."""
 
+import copy
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -74,14 +76,26 @@ def data():
     return X, np.digitize(signal, [0.5, 2.0]), signal
 
 
+_CACHE = {}
+
+
 def _fit(name, data, **kwargs):
-    model, method = WRAPPERS[name]
+    """A fitted copy of the wrapper, fitted once per setting."""
+    method = WRAPPERS[name][1]
+    key = (name, *kwargs.items())
+    if key not in _CACHE:
+        _CACHE[key] = _fit_once(name, data, **kwargs)
+    model = copy.deepcopy(_CACHE[key])
+    return model, lambda frame: np.asarray(getattr(model, method)(frame), dtype=float)
+
+
+def _fit_once(name, data, **kwargs):
+    model, _method = WRAPPERS[name]
     X, y, signal = data
     target = signal if name in REGRESSION else y
     if name.startswith("pu"):
         target = (y > 0) & (np.arange(len(y)) % 2 == 0)
-    model = clone(model).set_params(cv=4, random_state=0, **kwargs).fit(X, target)
-    return model, lambda frame: np.asarray(getattr(model, method)(frame), dtype=float)
+    return clone(model).set_params(cv=4, random_state=0, **kwargs).fit(X, target)
 
 
 def _new(X):
@@ -110,8 +124,8 @@ class TestEveryWrapper:
         if name != "cv_plus":  # always uses all fold models
             assert not np.array_equal(score(_new(X)), by_global)
 
-    @pytest.mark.parametrize("fmt", ["joblib", "skops", "pickle"])
-    def test_save_and_load(self, data, name, fmt, tmp_path):
+    def test_save_and_load(self, data, name, tmp_path):
+        fmt = ("joblib", "skops", "pickle")[list(WRAPPERS).index(name) % 3]
         if fmt == "skops":
             pytest.importorskip("skops")
         both = pd.concat([data[0], _new(data[0])])

@@ -383,8 +383,9 @@ def _clean_cases():
     cases = []
     for name, loader in (("cancer", load_breast_cancer), ("wine", load_wine), ("iris", load_iris)):
         data = loader(as_frame=True)
-        cases.append((name, logreg, data.data, data.target.to_numpy()))
-        cases.append((name + "-tree", _tree(), data.data, data.target.to_numpy()))
+        features = data.data.iloc[:, :12]
+        cases.append((name, logreg, features, data.target.to_numpy()))
+        cases.append((name + "-tree", _tree(), features, data.target.to_numpy()))
     diabetes = load_diabetes(as_frame=True)
     cases.append(("diabetes", Ridge(), diabetes.data, diabetes.target.to_numpy()))
     X, y = _base()
@@ -499,7 +500,7 @@ def test_search_inside_the_folds_is_supported():
 def test_pipeline_fits_its_steps_inside_the_folds():
     rng = np.random.default_rng(0)
     n = 300
-    X = pd.DataFrame(rng.normal(size=(n, 200)), columns=[f"f{i}" for i in range(200)])
+    X = pd.DataFrame(rng.normal(size=(n, 60)), columns=[f"f{i}" for i in range(60)])
     X.insert(0, "id", np.arange(n))
     y = rng.integers(0, 2, n)
     pipe = OOSPipeline(
@@ -521,7 +522,7 @@ from sklearn.linear_model import LogisticRegression
 import outofsample as oos
 rng = np.random.default_rng(0)
 n = 300
-X = pd.DataFrame(rng.normal(size=(n, 200)), columns=[f"f{i}" for i in range(200)])
+X = pd.DataFrame(rng.normal(size=(n, 60)), columns=[f"f{i}" for i in range(60)])
 X.insert(0, "id", np.arange(n))
 y = rng.integers(0, 2, n)
 pipe = oos.OOSPipeline(

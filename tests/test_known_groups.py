@@ -1,6 +1,7 @@
 """New rows of a known group go to the models that held the group out."""
 
 import warnings
+from functools import cache
 
 import numpy as np
 import pandas as pd
@@ -57,10 +58,16 @@ def _fit(name, X, y, **kwargs):
         return make(id_col="id", cv=5, random_state=0, group_col="grp", **kwargs).fit(X, y), score
 
 
+@cache
+def _fitted(name):
+    """Model on grouped noise; for tests that do not change it."""
+    X, y = noise_data("int", grouped=True)
+    return X, *_fit(name, X, y)
+
+
 @pytest.mark.parametrize("name", MODELS)
 def test_new_ids_score_like_the_training_rows_of_their_group(name, tmp_path):
-    X, y = noise_data("int", grouped=True)
-    model, score = _fit(name, X, y)
+    X, model, score = _fitted(name)
     new = X.assign(id=X["id"] + 10_000)
     expected = score(model, X)
     np.testing.assert_allclose(score(model, new), expected)
@@ -72,8 +79,7 @@ def test_new_ids_score_like_the_training_rows_of_their_group(name, tmp_path):
 
 @pytest.mark.parametrize("name", ["classifier", "calibrated", "stacking_classifier", "pu_bagging"])
 def test_new_groups_and_missing_groups_use_the_general_model(name):
-    X, y = noise_data("int", grouped=True)
-    model, score = _fit(name, X, y)
+    X, model, score = _fitted(name)
     new = X.assign(id=X["id"] + 10_000, grp="unknown")
     score(model, new)
     assert model.last_routing_["n_general"] == len(X)
@@ -84,8 +90,7 @@ def test_new_groups_and_missing_groups_use_the_general_model(name):
 
 @pytest.mark.parametrize("name", MODELS)
 def test_group_type_mismatch(name):
-    X, y = noise_data("int", grouped=True)
-    model, score = _fit(name, X, y)
+    X, model, score = _fitted(name)
     with pytest.raises(ValueError, match="Prediction groups are numeric"):
         score(model, X.assign(id=X["id"] + 10_000, grp=np.arange(len(X))))
 
@@ -115,22 +120,24 @@ def test_time_buckets_as_groups():
 class TestMissingGroupColumn:
     @pytest.mark.parametrize("name", MODELS)
     def test_new_rows(self, name):
-        X, y = noise_data("int", grouped=True)
-        model, score = _fit(name, X, y)
+        X, model, score = _fitted(name)
         new = X.assign(id=X["id"] + 10_000).drop(columns="grp")
         with pytest.raises(ValueError, match=r"no column 'grp' .group_col., but 240 rows are new"):
             score(model, new)
         with pytest.raises(ValueError, match="no column 'grp'"):
             routing_report(model, new)
+
+    @pytest.mark.parametrize("name", ["classifier", "conformal_sub_folds", "pu_bagging"])
+    def test_new_rows_without_strict(self, name):
+        X, y = noise_data("int", grouped=True)
         relaxed, score = _fit(name, X, y, strict=False)
         with pytest.warns(UserWarning, match="no column 'grp'"):
-            score(relaxed, new)
+            score(relaxed, X.assign(id=X["id"] + 10_000).drop(columns="grp"))
         assert relaxed.last_routing_["n_general"] == 240
 
     @pytest.mark.parametrize("name", MODELS)
     def test_known_ids_do_not_need_it(self, name):
-        X, y = noise_data("int", grouped=True)
-        model, score = _fit(name, X, y)
+        X, model, score = _fitted(name)
         np.testing.assert_allclose(score(model, X.drop(columns="grp")), score(model, X))
 
     def test_without_ids(self):

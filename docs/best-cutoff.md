@@ -92,5 +92,5 @@ The comparisons of this section were run with 200 resamples. The search of the p
 - **Time-based folds.** `best_score_` uses cutoffs from earlier folds only. The cutoff itself and the intervals use all scored rows, so under drift they describe the past. Rows of the first block have no out-of-sample score and take no part in the search (`n_unscored_`); `predict` returns for them what `OOSClassifier` returns.
 - **Small samples.** With 500 rows the interval for F1 was 0.28 wide on the rare-class datasets. A cutoff from so little data is not worth much more than the default.
 - **Two classes only.** Row weights are passed to the estimator, but the search counts every row once.
-- **Not a final step of `OOSPipeline` yet.** Put the other steps in a scikit-learn `Pipeline` and pass it as `estimator`; every step is then fitted inside each fold as well.
+- With `OOSRepeated`, every repeat has its own cutoff, and the labels are a majority vote.
 - **No calibration.** The cutoff is on the raw scores of the estimator. It is not a probability to compare with costs unless the estimator is calibrated.

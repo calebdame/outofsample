@@ -12,6 +12,7 @@ from sklearn.utils import check_random_state
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
+from ._diagnostics import _router
 from ._facade import DelegatingWrapper, _wrapped_has, is_composite, shared_parameters
 from ._intervals import interval_coverage
 from ._metrics import compute_fold_metrics, resolve_scoring
@@ -37,7 +38,8 @@ class OOSRepeated(DelegatingWrapper):
 
     - Probabilities, predicted values and decision values: mean. Labels
       follow from the mean probabilities, or from a majority vote for models
-      without probabilities.
+      without probabilities and for ``OOSThresholdClassifier``, whose repeats
+      have a cutoff each.
     - Intervals: median of the lower and of the upper ends. Prediction sets:
       labels that are in more than half of the sets. If every repeat covers
       with probability ``1 - alpha``, a majority of them covers with at least
@@ -70,7 +72,9 @@ class OOSRepeated(DelegatingWrapper):
     Attributes:
         repeats_: The fitted wrappers.
         cv_results_: ``"overall"``: metrics of the averaged predictions;
-            ``"repeats"``: overall metrics of every single repeat.
+            ``"repeats"``: overall metrics of every single repeat;
+            ``"folds"``: metrics of the folds of all repeats, one after the
+            other. Single fold models score a little worse than the average.
 
     Examples:
         >>> from outofsample import OOSCalibratedClassifier, OOSRepeated
@@ -196,18 +200,33 @@ class OOSRepeated(DelegatingWrapper):
         has_proba = hasattr(self, "predict_proba")
         self._oos_probs_ = self.predict_proba(frame, ids=ids) if has_proba else None
         is_clf = is_classifier(self.repeats_[0])
-        self._cv_results_ = {
-            "overall": compute_fold_metrics(
-                y,
-                self._oos_preds_,
-                self._oos_probs_,
+        scoring = resolve_scoring(self.scoring, is_clf, strict=self.strict)
+
+        def metrics(labels: Any, probs: Any, part: Any = slice(None)) -> dict[str, float]:
+            return compute_fold_metrics(
+                y[part],
+                labels[part],
+                None if probs is None else probs[part],
                 is_clf,
-                resolve_scoring(self.scoring, is_clf, strict=self.strict),
+                scoring,
                 classes=self.classes_ if is_clf else None,
-            ),
-            "repeats": [
-                getattr(repeat, "cv_results_", {}).get("overall", {}) for repeat in self.repeats_
-            ],
+            )
+
+        # The final output of every repeat, so that all numbers are of one kind
+        labels = self.predict_repeats(frame, ids=ids)
+        probs = self.predict_repeats(frame, ids=ids, method="predict_proba") if has_proba else None
+        rows = predict_rows(self, frame, ids, check=False)
+        repeats, folds = [], []
+        for r, repeat in enumerate(self.repeats_):
+            single = None if probs is None else probs[r]
+            repeats.append(metrics(labels[r], single))
+            if _router(repeat)[1] is not None:  # bags have no folds
+                routes = _routes(repeat, rows)
+                folds += [metrics(labels[r], single, routes == k) for k in np.unique(routes)]
+        self._cv_results_ = {
+            "overall": metrics(self._oos_preds_, self._oos_probs_),
+            "repeats": repeats,
+            "folds": folds,
         }
         # The statistics describe prediction calls, not fit
         self.__dict__.pop("_last_routing_", None)
@@ -280,7 +299,7 @@ class OOSRepeated(DelegatingWrapper):
         check_is_fitted(self)
         if not is_classifier(self.repeats_[0]):
             return self.predict_repeats(X, ids=ids).mean(axis=0)
-        if hasattr(self, "predict_proba"):
+        if hasattr(self, "predict_proba") and not _has_cutoff(self.repeats_[0]):
             return pick_labels(np.asarray(self.classes_), self.predict_proba(X, ids=ids))
         votes = self.predict_repeats(X, ids=ids)
         counts = np.stack([(votes == label).sum(axis=0) for label in self.classes_])
@@ -448,6 +467,15 @@ class OOSRepeated(DelegatingWrapper):
         return hasattr(self, "repeats_")
 
 
+def _has_cutoff(wrapper: Any) -> bool:
+    """True if a fitted wrapper cuts its scores somewhere else than at the largest one."""
+    while wrapper is not None:
+        if hasattr(wrapper, "best_threshold_"):
+            return True
+        wrapper = getattr(wrapper, "final_estimator_", None)
+    return False
+
+
 def _can_skip_general(wrapper: Any) -> bool:
     """True if the wrapper can be fitted and used without a general model."""
     from ._search import OOSSearch
@@ -468,7 +496,5 @@ def _new_rows(wrapper: Any) -> str:
 
 def _routes(wrapper: Any, rows: Any) -> np.ndarray:
     """Fold of every row in one repeat, ``-1`` for new rows."""
-    from ._diagnostics import _router
-
     owner, n_folds = _router(wrapper)
     return owner._bag_rows(rows) if n_folds is None else route_rows(owner, rows)

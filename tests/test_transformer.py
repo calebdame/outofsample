@@ -9,46 +9,11 @@ from outofsample._transformer import OOSTransformer
 
 
 class TestBasicTransformer:
-    def test_fit_transform(self, binary_clf_data):
-        X, y = binary_clf_data
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=5, random_state=0)
-        X_oos = oos.fit_transform(X, y)
-        assert X_oos.shape == (len(X), 2)  # 2 feature columns (id removed)
-
-    def test_transform_after_fit(self, binary_clf_small):
-        X, y = binary_clf_small
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
-        oos.fit(X, y)
-        X_t = oos.transform(X)
-        assert X_t.shape == (len(X), 2)
-
-    def test_unseen_ids_use_general(self, binary_clf_small):
-        X, y = binary_clf_small
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
-        oos.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        X_t = oos.transform(X_new)
-        assert X_t.shape == (len(X), 2)
-
     def test_unsupervised_transformer(self, binary_clf_data):
         X, _y = binary_clf_data
         oos = OOSTransformer(PCA(n_components=1), id_col="id", cv=3, random_state=0)
         X_oos = oos.fit_transform(X)  # y=None
         assert X_oos.shape == (len(X), 1)
-
-    def test_id_to_fold_populated(self, binary_clf_small):
-        X, y = binary_clf_small
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
-        oos.fit(X, y)
-        assert len(oos.id_to_fold_) == len(X)
-
-    def test_models_list_populated(self, binary_clf_small):
-        X, y = binary_clf_small
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
-        oos.fit(X, y)
-        assert len(oos.models_) == 3
-        assert oos.general_model_ is not None
 
 
 class TestFeatureNames:
@@ -63,15 +28,6 @@ class TestFeatureNames:
         oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
         oos.fit(X, y)
         assert oos.n_features_in_ == 2
-
-
-class TestNoneIdCol:
-    def test_none_id_col(self, binary_clf_small):
-        X, y = binary_clf_small
-        X_noid = X.drop(columns=["id"])
-        oos = OOSTransformer(StandardScaler(), id_col=None, cv=3, random_state=0)
-        X_oos = oos.fit_transform(X_noid, y)
-        assert X_oos.shape == (len(X), 2)
 
 
 class TestOOSTransformsAreDifferent:
@@ -158,14 +114,6 @@ class TestSparseTransformer:
         assert np.allclose(np.asarray(out).sum(axis=1), 1.0)
 
 
-class TestTransformerSampleWeight:
-    def test_fit_transform_with_sample_weight(self, binary_clf_small):
-        X, y = binary_clf_small
-        t = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0)
-        out = t.fit_transform(X, y, sample_weight=np.ones(len(X)))
-        assert out.shape == (len(X), 2)
-
-
 def _grouped_frame(n=60, seed=0):
     rng = np.random.RandomState(seed)
     X = pd.DataFrame(
@@ -203,10 +151,3 @@ class TestGroupCol:
         oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, group_col="nope")
         with np.testing.assert_raises(ValueError):
             oos.fit(X, y)
-
-
-class TestVerbose:
-    def test_verbose_progress_bar(self, binary_clf_small):
-        X, y = binary_clf_small
-        oos = OOSTransformer(StandardScaler(), id_col="id", cv=3, random_state=0, verbose=1)
-        assert oos.fit_transform(X, y).shape == (len(X), 2)

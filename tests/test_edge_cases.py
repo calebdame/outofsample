@@ -59,7 +59,7 @@ class TestCalibratorWeights:
         X, rng = _frame(2000)
         y = (rng.uniform(size=2000) < 1 / (1 + np.exp(-(X["f0"] - 2)))).astype(int).to_numpy()
         weight = np.where(y == 1, 5.0, 1.0)
-        for calibration_cv in ("cross", 2):
+        for calibration_cv in ("cross", 2)[: 2 if method == "beta" else 1]:
             model = OOSCalibratedClassifier(
                 LogisticRegression(),
                 calibration_method=method,
@@ -121,8 +121,8 @@ class TestRareClasses:
     def _fold_without_a_class():
         X, _rng = _frame(300)
         y = np.digitize(X["f0"], [-0.3, 0.7])
-        # Every row of class 2 is in fold 0, so its model does not know the class
-        fold = np.where(y == 2, 0, 1 + np.arange(300) % 2)
+        # Every row of class 1 is in fold 0, so its model does not know the class
+        fold = np.where(y == 1, 0, 1 + np.arange(300) % 2)
         fold[:20] = 0
         return X, y, PredefinedSplit(fold)
 
@@ -133,7 +133,7 @@ class TestRareClasses:
         assert values.shape == (300, 3)
         lacking = model.id_to_fold_
         in_fold_0 = np.array([lacking[i] == 0 for i in X["id"]])
-        assert (values[in_fold_0, 2] == np.finfo(float).min).all()
+        assert (values[in_fold_0, 1] == np.finfo(float).min).all()
         np.testing.assert_array_equal(values.argmax(axis=1), model.predict(X))
 
     def test_ovo_is_refused_clearly(self):

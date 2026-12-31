@@ -11,13 +11,26 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# What runs where (the job names are required checks):
+#   3.10, 3.14          whole suite, the newest Python with coverage
+#   3.13                type check and a core set
+#   minimum versions    whole suite with the oldest supported dependencies
+#   pandas 2            dates, IDs and saved models, which depend on pandas
+#   extras              tests that need xgboost, lightgbm, catboost, shap or polars
 jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.13', '3.14']
+        include:
+        - python-version: '3.10'
+          tests: ""
+        - python-version: '3.13'
+          tests: "tests/test_oos_invariants.py tests/test_noise_matrix.py tests/test_sklearn_api.py"
+        - python-version: '3.14'
+          tests: "--cov=outofsample --cov-report=term-missing --cov-report=xml"
+    name: build (${{ matrix.python-version }})
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
@@ -27,19 +40,28 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev]"
+        pip install -e ".[dev]" skops
     - name: Lint
+      if: matrix.python-version == '3.14'
       run: |
         ruff format --check src tests examples
         ruff check src tests examples
     - name: Type check
       run: mypy src/outofsample
     - name: Test
-      run: pytest
+      run: pytest -n auto --dist loadfile ${{ matrix.tests }}
+    - name: Coverage summary
+      if: matrix.python-version == '3.14'
+      run: python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY" || true
+    - uses: actions/upload-artifact@v4
+      if: matrix.python-version == '3.14'
+      with:
+        name: coverage-xml
+        path: coverage.xml
 
   versions:
-    # pandas 2 (datetime64[ns] is its default unit) and the oldest supported
-    # versions of the dependencies. Both also load models saved by 1.1.0.
+    # pandas 2 has datetime64[ns] as its default unit. Both jobs load models
+    # saved by 1.1.0.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -48,9 +70,15 @@ jobs:
         - name: pandas 2
           python-version: '3.12'
           requirements: "pandas==2.* skops"
+          tests: >-
+            tests/test_legacy_models.py tests/test_id_matching.py tests/test_id_types.py
+            tests/test_no_id_col.py tests/test_time_folds.py tests/test_noise_matrix.py
+            tests/test_oos_invariants.py tests/test_persistence.py tests/test_known_groups.py
+            tests/test_suspicious.py tests/test_binning.py
         - name: minimum versions
           python-version: '3.10'
           requirements: "numpy==1.23.* pandas==1.5.* scikit-learn==1.2.* scipy==1.10.* joblib==1.2.*"
+          tests: ""
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -61,16 +89,15 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e . pytest ${{ matrix.requirements }}
+        pip install -e . pytest pytest-xdist ${{ matrix.requirements }}
         pip install --no-deps --target "$RUNNER_TEMP/outofsample-1.1.0" outofsample==1.1.0
     - name: Test
       env:
         OUTOFSAMPLE_1_1_0: ${{ runner.temp }}/outofsample-1.1.0
-      run: pytest
+      run: pytest -n auto --dist loadfile ${{ matrix.tests }}
 
   extras:
-    # Runs the xgboost / lightgbm / catboost / shap tests that the core job
-    # skips, fails if any of them is still skipped, and reports coverage
+    # Fails if one of its tests is skipped, i.e. a package could not be imported
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -81,20 +108,12 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev,all]" shap
-    - name: Test with coverage
+        pip install -e ".[all]" pytest shap
+    - name: Test
       run: |
         set -o pipefail
-        pytest -rs --cov=outofsample --cov-report=term-missing --cov-report=xml | tee pytest.log
+        pytest -rs -m extras | tee pytest.log
         if grep -q "could not import" pytest.log; then
           echo "Optional-dependency tests were skipped" >&2
           exit 1
         fi
-    - name: Coverage summary
-      if: always()
-      run: python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY" || true
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: coverage-xml
-        path: coverage.xml

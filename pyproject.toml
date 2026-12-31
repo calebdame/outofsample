@@ -41,7 +41,7 @@ progress = ["tqdm"]
 skops = ["skops>=0.10"]
 polars = ["polars>=1.0"]
 all = ["xgboost", "lightgbm", "catboost", "tqdm", "skops>=0.10", "polars>=1.0"]
-dev = ["pytest", "pytest-cov", "ruff", "mypy"]
+dev = ["pytest", "pytest-cov", "pytest-xdist", "ruff", "mypy"]
 
 [project.urls]
 Repository = "https://github.com/calebdame/outofsample"
@@ -65,3 +65,4 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["extras: needs xgboost, lightgbm, catboost, shap or polars"]

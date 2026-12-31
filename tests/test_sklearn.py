@@ -5,7 +5,6 @@ import pytest
 from sklearn.base import clone
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.model_selection import GridSearchCV
-from sklearn.pipeline import Pipeline
 
 from outofsample import OOSClassifier, OOSRegressor
 
@@ -66,19 +65,6 @@ class TestGetSetParams:
         model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=5)
         model.set_params(cv=3)
         assert model.cv == 3
-
-
-class TestPipeline:
-    def test_as_final_step(self, binary_clf_small):
-        X, y = binary_clf_small
-        pipe = Pipeline(
-            [
-                ("oos", OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3)),
-            ]
-        )
-        pipe.fit(X, y)
-        preds = pipe.predict(X)
-        assert len(preds) == len(X)
 
 
 class TestGridSearchCV:

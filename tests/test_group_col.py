@@ -15,7 +15,6 @@ from outofsample import (
     OOSConformalRegressor,
     OOSPipeline,
     OOSPUClassifier,
-    OOSRegressor,
     OOSStackingClassifier,
     OOSTransformer,
 )
@@ -78,19 +77,6 @@ class TestGroupColClassifier:
         model.fit(X, y_clf)
         assert isinstance(model.cv_strategy_, StratifiedGroupKFold)
 
-    def test_group_col_predictions_work(self, panel_data):
-        X, y_clf, _ = panel_data
-        model = OOSClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="row_id",
-            cv=5,
-            random_state=0,
-            group_col="customer_id",
-        )
-        model.fit(X, y_clf)
-        preds = model.predict(X)
-        assert len(preds) == len(X)
-
     def test_group_col_not_in_features(self, panel_data):
         """group_col should be removed from features before training."""
         X, y_clf, _ = panel_data
@@ -104,21 +90,6 @@ class TestGroupColClassifier:
         model.fit(X, y_clf)
         # Features should be feat1 + feat2 only (row_id removed as id_col, customer_id as group_col)
         assert model.n_features_in_ == 2
-
-
-class TestGroupColRegressor:
-    def test_group_col_regression(self, panel_data):
-        X, _, y_reg = panel_data
-        model = OOSRegressor(
-            LinearRegression(),
-            id_col="row_id",
-            cv=5,
-            random_state=0,
-            group_col="customer_id",
-        )
-        model.fit(X, y_reg)
-        preds = model.predict(X)
-        assert len(preds) == len(X)
 
 
 class TestGroupColConformal:

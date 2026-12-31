@@ -83,22 +83,7 @@ class TestSHAPWrapper:
         with pytest.raises((ValueError, AttributeError)):
             SHAPWrapper(model)
 
-    def test_shap_tree_explainer(self, binary_clf_small):
-        shap = pytest.importorskip("shap")
-        X, y = binary_clf_small
-        model = OOSClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        sw = SHAPWrapper(model)
-        explainer = shap.TreeExplainer(sw.model)
-        X_features = X.drop(columns=["id"])
-        shap_values = explainer.shap_values(X_features)
-        assert shap_values is not None
-
+    @pytest.mark.extras
     def test_fold_aware_shap_values(self, binary_clf_small):
         """SHAP values use fold models for training IDs, general model for unseen."""
         pytest.importorskip("shap")
@@ -121,6 +106,7 @@ class TestSHAPWrapper:
             # n_features dimension should match
             assert sv.shape[1] == X_features.shape[1]
 
+    @pytest.mark.extras
     def test_fold_aware_shap_xgboost(self, binary_clf_small):
         """XGBoost produces 2D ndarray SHAP values."""
         pytest.importorskip("shap")
@@ -141,6 +127,7 @@ class TestSHAPWrapper:
         assert sv_arr.shape[0] == len(X_features)
         assert sv_arr.shape[1] == X_features.shape[1]
 
+    @pytest.mark.extras
     @pytest.mark.filterwarnings("ignore:LightGBM binary classifier:UserWarning")
     def test_fold_aware_shap_lightgbm(self, binary_clf_small):
         """LightGBM produces 2D ndarray SHAP values."""
@@ -162,6 +149,7 @@ class TestSHAPWrapper:
         assert sv_arr.shape[0] == len(X_features)
         assert sv_arr.shape[1] == X_features.shape[1]
 
+    @pytest.mark.extras
     def test_fold_aware_shap_catboost(self, binary_clf_small):
         """CatBoost produces 2D ndarray SHAP values."""
         pytest.importorskip("shap")
@@ -182,6 +170,7 @@ class TestSHAPWrapper:
         assert sv_arr.shape[0] == len(X_features)
         assert sv_arr.shape[1] == X_features.shape[1]
 
+    @pytest.mark.extras
     def test_fold_aware_shap_with_unseen_ids(self, binary_clf_small):
         """Unseen IDs should use the general model for SHAP."""
         pytest.importorskip("shap")

@@ -79,6 +79,12 @@ WRAPPERS = {
         lambda **k: OOSCalibratedClassifier(_tree(), calibration_method="isotonic", **k),
         _positive_score,
     ),
+    "calibrated_sub_folds": (
+        lambda **k: OOSCalibratedClassifier(
+            _tree(), calibration_method="isotonic", calibration_cv=3, **k
+        ),
+        _positive_score,
+    ),
     "conformal_classifier": (
         lambda **k: OOSConformalClassifier(_tree(), **k),
         _positive_score,
@@ -125,6 +131,9 @@ WRAPPERS = {
 }
 
 
+ID_TYPE_WRAPPERS = ("classifier", "calibrated_sub_folds", "pu_bagging")
+
+
 def noise_data(id_type, grouped, seed=0):
     """Noise frame; grouped rows are near copies that share their label."""
     rng = np.random.RandomState(seed)
@@ -139,9 +148,17 @@ def noise_data(id_type, grouped, seed=0):
     return X, y
 
 
+# All wrappers find their rows with the same code, so every ID type runs with one
+# wrapper of each kind of map (folds, sub-folds, bags), and every wrapper with the
+# type that failed in 1.1.0
+CASES = [
+    *((wrapper, "datetime_ns") for wrapper in WRAPPERS),
+    *((wrapper, t) for t in ID_TYPES if t != "datetime_ns" for wrapper in ID_TYPE_WRAPPERS),
+]
+
+
 @pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
-@pytest.mark.parametrize("id_type", ID_TYPES)
-@pytest.mark.parametrize("wrapper", WRAPPERS)
+@pytest.mark.parametrize(("wrapper", "id_type"), CASES)
 def test_training_rows_are_scored_out_of_sample(wrapper, id_type, grouped):
     from sklearn.metrics import roc_auc_score
 

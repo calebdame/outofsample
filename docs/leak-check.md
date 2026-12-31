@@ -165,7 +165,18 @@ boosting per dataset).
 The findings on the five datasets in the last two rows are correct. The four
 with repeated records have exact copies of rows in different folds, and the
 tree models score higher because of them (0.02 to 0.08; the linear models do
-not, and get no finding). `boat` alone predicts survival with a skill of
+not, and get no finding). Repeated records can also be legitimate: two wines with the same
+measurements, for example. The finding says that the score is higher because of the copies, not that
+they are wrong. Look at some of them:
+
+- One record is stored several times: remove the copies, or give them one ID or
+  group.
+- Different cases have equal values, and new data will repeat old rows in the
+  same way: keep them. The score is right for such data.
+- Different cases, but new data will not repeat old rows: use the honest score
+  of the report.
+
+`boat` alone predicts survival with a skill of
 0.94 where all other columns reach 0.68 to 0.74, and `name` is an ID-like feature
 with signal.
 

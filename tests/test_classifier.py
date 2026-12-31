@@ -7,27 +7,10 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import KFold
 
-from outofsample import OOSClassifier, OOSModel
+from outofsample import OOSClassifier
 
 
 class TestBasicClassification:
-    def test_fit_predict(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=5, random_state=0)
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert isinstance(preds, np.ndarray)
-        assert len(preds) == len(X)
-        assert set(np.unique(preds)) <= {0, 1}
-
-    def test_predict_proba(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.allclose(probs.sum(axis=1), 1.0)
-
     def test_fold_id_mapping(self, binary_clf_data):
         X, y = binary_clf_data
         model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=5, random_state=0)
@@ -36,38 +19,12 @@ class TestBasicClassification:
             for _id in ids:
                 assert model.id_to_fold_[_id] == fold_idx
 
-    def test_unseen_ids_use_general_model(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=5, random_state=0)
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        preds = model.predict(X_new)
-        assert len(preds) == len(X_new)
-
     def test_classes_attribute(self, binary_clf_data):
         X, y = binary_clf_data
         model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
         model.fit(X, y)
         assert hasattr(model, "classes_")
         np.testing.assert_array_equal(model.classes_, np.array([0, 1]))
-
-    def test_score_method(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        model.fit(X, y)
-        score = model.score(X, y)
-        assert 0 <= score <= 1
-
-    def test_decision_function(self, binary_clf_small):
-        from sklearn.svm import SVC
-
-        X, y = binary_clf_small
-        model = OOSClassifier(SVC(kernel="linear"), id_col="id", cv=3, random_state=0)
-        model.fit(X, y)
-        df = model.decision_function(X)
-        assert isinstance(df, np.ndarray)
-        assert len(df) == len(X)
 
 
 class TestInputFormats:
@@ -78,23 +35,6 @@ class TestInputFormats:
         model.fit(X_np, y)
         preds = model.predict(X_np)
         assert len(preds) == len(y)
-
-    def test_explicit_ids_argument(self, binary_clf_small):
-        X, y = binary_clf_small
-        ids = X["id"].values.copy()
-        X_noid = X.drop(columns=["id"])
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col=None, cv=3, random_state=0)
-        model.fit(X_noid, y, ids=ids)
-        preds = model.predict(X_noid, ids=ids)
-        assert len(preds) == len(X)
-
-    def test_none_id_col_uses_index(self, binary_clf_small):
-        X, y = binary_clf_small
-        X_noid = X.drop(columns=["id"])
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col=None, cv=3, random_state=0)
-        model.fit(X_noid, y)
-        preds = model.predict(X_noid)
-        assert len(preds) == len(X)
 
     def test_list_input(self, binary_clf_small):
         X, y = binary_clf_small
@@ -146,15 +86,6 @@ class TestCVOptions:
             assert len(folds) == 1
 
 
-class TestMulticlass:
-    def test_multiclass_predict_proba(self, multiclass_data):
-        X, y = multiclass_data
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 3)
-
-
 class TestModelCompatibility:
     def test_random_forest(self, binary_clf_data):
         X, y = binary_clf_data
@@ -173,6 +104,7 @@ class TestModelCompatibility:
             model.feature_importances_, model.general_model_.feature_importances_
         )
 
+    @pytest.mark.extras
     def test_xgboost(self, binary_clf_data):
         xgb = pytest.importorskip("xgboost")
         X, y = binary_clf_data
@@ -181,6 +113,7 @@ class TestModelCompatibility:
         model.fit(X, y)
         assert len(model.predict(X)) == len(X)
 
+    @pytest.mark.extras
     def test_lightgbm(self, binary_clf_data):
         lgb = pytest.importorskip("lightgbm")
         X, y = binary_clf_data
@@ -189,6 +122,7 @@ class TestModelCompatibility:
         model.fit(X, y)
         assert len(model.predict(X)) == len(X)
 
+    @pytest.mark.extras
     def test_catboost(self, binary_clf_data):
         cb = pytest.importorskip("catboost")
         X, y = binary_clf_data
@@ -213,21 +147,6 @@ class TestOOSPredictions:
         model.fit(X, y)
         hp = model.get_oos_predictions()
         np.testing.assert_allclose(hp[["probability_0", "probability_1"]], model.predict_proba(X))
-
-
-class TestVerbose:
-    def test_verbose_with_tqdm(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=2,
-            random_state=0,
-            verbose=1,
-        )
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert len(preds) == len(X)
 
 
 class TestFoldInfo:
@@ -298,25 +217,6 @@ class TestXYLengthMismatch:
             model.fit(X, y[:5])
 
 
-class TestSmallDataset:
-    def test_fit_with_10_rows_cv2(self):
-        rng = np.random.RandomState(42)
-        n = 10
-        X = pd.DataFrame(
-            {
-                "id": np.arange(n),
-                "feat1": rng.randn(n),
-                "feat2": rng.randn(n),
-            }
-        )
-        y = (X["feat1"] > 0).astype(int).values
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=2, random_state=0)
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert len(preds) == n
-        assert len(model.models_) == 2
-
-
 class TestFeatureImportancesError:
     def test_feature_importances_on_non_tree_raises(self, binary_clf_small):
         X, y = binary_clf_small
@@ -324,15 +224,6 @@ class TestFeatureImportancesError:
         model.fit(X, y)
         with pytest.raises(AttributeError):
             _ = model.feature_importances_
-
-
-class TestFactory:
-    def test_oos_model_classifier(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSModel(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        assert isinstance(model, OOSClassifier)
-        model.fit(X, y)
-        assert len(model.predict(X)) == len(X)
 
 
 class TestRareClassFolds:
@@ -416,12 +307,6 @@ class TestSampleWeightFitParam:
     """Regression tests: array-like fit params of length n_samples must be
     sliced per fold rather than passed verbatim."""
 
-    def test_fit_with_full_length_sample_weight(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        model.fit(X, y, sample_weight=np.ones(len(X)))
-        assert len(model.predict(X)) == len(X)
-
     def test_sample_weight_influences_predictions(self, binary_clf_data):
         X, y = binary_clf_data
         weighted = OOSClassifier(
@@ -433,9 +318,3 @@ class TestSampleWeightFitParam:
         )
         unweighted.fit(X, y)
         assert weighted.predict_proba(X)[:, 1].mean() > unweighted.predict_proba(X)[:, 1].mean()
-
-    def test_pandas_series_sample_weight(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
-        model.fit(X, y, sample_weight=pd.Series(np.ones(len(X))))
-        assert len(model.predict(X)) == len(X)

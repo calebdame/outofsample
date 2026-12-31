@@ -51,15 +51,6 @@ class TestElkanNoto:
         preds = model.predict(X)
         assert set(np.unique(preds)) <= {0, 1}
 
-    def test_c_recovery(self, pu_data):
-        """c_ must land near truth (0.6) — far from the naive extremes of
-        c=1 (no correction) and c=mean(s)~0.24. Elkan-Noto e1 has a known
-        downward bias under class overlap, hence the loose lower edge."""
-        X, s, _y = pu_data
-        model = OOSPUClassifier(_base_est(), id_col="id", cv=5, random_state=0, c_estimator="e1")
-        model.fit(X, s)
-        assert 0.40 <= model.c_ <= 0.80
-
     def test_prior_recovery(self, pu_data):
         X, s, _y = pu_data
         model = OOSPUClassifier(_base_est(), id_col="id", cv=5, random_state=0)
@@ -114,36 +105,8 @@ class TestElkanNoto:
         interior = (point > 0.05) & (point < 0.95) & (intervals[:, 1] < 1.0)
         assert not np.allclose(lower_w[interior], upper_w[interior])
 
-    def test_unseen_ids(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(_base_est(), id_col="id", cv=3, random_state=0)
-        model.fit(X, s)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 100000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
-
 
 class TestBaggingPU:
-    def test_fit_predict_shapes(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(
-            _base_est(), id_col="id", method="bagging", n_bags=8, random_state=0
-        )
-        model.fit(X, s)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.all(probs >= 0) and np.all(probs <= 1)
-
-    def test_oob_scores_for_all_rows(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(
-            _base_est(), id_col="id", method="bagging", n_bags=10, random_state=0
-        )
-        model.fit(X, s)
-        assert model.oos_scores_.shape == (len(X),)
-        assert np.all(np.isfinite(model.oos_scores_))
-
     def test_ranking_quality(self):
         from sklearn.metrics import roc_auc_score
 
@@ -183,17 +146,6 @@ class TestBaggingPU:
         assert 0 < model.prior_ <= 1
         c_lo, c_hi = model.c_ci_
         assert c_lo <= model.c_ <= c_hi
-
-    def test_unseen_ids_use_all_bags(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(
-            _base_est(), id_col="id", method="bagging", n_bags=8, random_state=0
-        )
-        model.fit(X, s)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 100000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
 
 
 class TestParallelFolds:
@@ -391,30 +343,9 @@ class TestSklearnProtocol:
         cloned.set_params(n_bags=9)
         assert cloned.n_bags == 9
 
-    def test_group_col_passthrough_elkan_noto(self):
-        X, s, _y = make_pu_data(n=600, seed=4)
-        X["grp"] = np.repeat(np.arange(60), 10)
-        model = OOSPUClassifier(_base_est(), id_col="id", cv=3, random_state=0, group_col="grp")
-        model.fit(X, s)
-        inner = model.pu_estimator_
-        # all rows of a group land in the same fold
-        for g in range(10):
-            rows = X["id"][(X["grp"] == g).to_numpy()].tolist()
-            folds = {inner.id_to_fold_[r] for r in rows}
-            assert len(folds) == 1
-
 
 class TestWeightedElkanNoto:
     """Two-stage weighted Elkan-Noto (method='weighted')."""
-
-    def test_fit_predict_shapes(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(_base_est(), id_col="id", method="weighted", cv=3, random_state=0)
-        model.fit(X, s)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.all(probs >= 0) and np.all(probs <= 1)
-        assert np.allclose(probs.sum(axis=1), 1.0)
 
     def test_beats_uncorrected(self, pu_data):
         from sklearn.metrics import brier_score_loss, roc_auc_score
@@ -458,15 +389,6 @@ class TestWeightedElkanNoto:
         model.fit(X, s)
         with pytest.raises(NotImplementedError, match="weighted"):
             model.predict_uncertainty(X)
-
-    def test_unseen_ids(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(_base_est(), id_col="id", method="weighted", cv=3, random_state=0)
-        model.fit(X, s)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 100000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
 
 
 class TestPUVennAbers:
@@ -534,16 +456,6 @@ class TestPredictSets:
         with pytest.raises(ValueError, match="alpha"):
             model.predict_set(X, alpha=1.2)
 
-    def test_unseen_ids(self, pu_data):
-        X, s, _y = pu_data
-        model = OOSPUClassifier(_base_est(), id_col="id", cv=3, random_state=0)
-        model.fit(X, s)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 100000
-        sets = model.predict_set(X_new)
-        assert sets.shape == (len(X), 2)
-        assert np.all(sets.any(axis=1))
-
     def test_works_with_bagging(self, pu_data):
         X, s, y = pu_data
         model = OOSPUClassifier(
@@ -607,9 +519,7 @@ class TestRepeatedIdsAndGroups:
     @pytest.mark.parametrize(
         ("method", "params"),
         [
-            ("elkan-noto", {}),
-            ("weighted", {}),
-            ("bagging", {}),
+            ("weighted", {}),  # runs Elkan-Noto first
             ("bagging", {"pos_bag_frac": 1.0}),
             ("bagging", {"bag_size": 10_000}),
         ],

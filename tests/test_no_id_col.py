@@ -2,6 +2,7 @@
 
 import io
 import warnings
+from functools import cache
 
 import joblib
 import numpy as np
@@ -53,15 +54,20 @@ def _model(X, y, **kwargs):
 @pytest.mark.parametrize("container", ["frame", "array"])
 @pytest.mark.parametrize("wrapper", WRAPPERS)
 class TestEveryWrapper:
-    def _data(self, container):
+    @staticmethod
+    @cache
+    def _fitted(wrapper, container):
+        """Data, a way to take rows of it, and a model that the tests do not change."""
         X, y = _frame()
-        if container == "array":
-            return X.to_numpy(), y, lambda data, rows: data[rows]
-        return X, y, lambda data, rows: data.iloc[rows]
+
+        def take(data, rows):
+            return data[rows] if container == "array" else data.iloc[rows]
+
+        X = X.to_numpy() if container == "array" else X
+        return X, y, take, *_fit(wrapper, X, y)
 
     def test_reordered_rows_and_subsets(self, wrapper, container):
-        X, y, take = self._data(container)
-        model, score = _fit(wrapper, X, y)
+        X, y, take, model, score = self._fitted(wrapper, container)
         full = score(model, X)
         assert roc_auc_score(y, full) < 0.65
         order = np.random.RandomState(1).permutation(240)
@@ -75,18 +81,16 @@ class TestEveryWrapper:
 
     def test_other_rows_are_new(self, wrapper, container):
         """New people with the same index and the same number of rows."""
-        X, y, take = self._data(container)
-        model, score = _fit(wrapper, X, y)
+        _X, _y, take, model, score = self._fitted(wrapper, container)
         new = _frame(seed=1)[0]
         new = new.to_numpy() if container == "array" else new
         for rows in (slice(None), slice(50), slice(1)):
             score(model, take(new, rows))
             assert model.last_routing_["n_seen"] == 0
 
-    @pytest.mark.parametrize("fmt", ["joblib", "pickle"])
-    def test_saved_model(self, wrapper, container, fmt, tmp_path):
-        X, y, take = self._data(container)
-        model, score = _fit(wrapper, X, y)
+    def test_saved_model(self, wrapper, container, tmp_path):
+        fmt = "pickle" if container == "array" else "joblib"
+        X, _y, take, model, score = self._fitted(wrapper, container)
         if fmt == "pickle":
             joblib.dump(model, tmp_path / "m")
             loaded = joblib.load(tmp_path / "m")

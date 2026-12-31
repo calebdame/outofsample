@@ -1,6 +1,7 @@
 """A failed save or refresh leaves the previous state intact."""
 
 import copy
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -32,6 +33,27 @@ def test_failed_save_keeps_the_previous_artifact(data, tmp_path, wrapper):
     bad = wrapper(Unpicklable(), random_state=0).fit(X, y)
     with pytest.raises(RuntimeError, match="cannot be saved"):
         save_model(bad, tmp_path, name="m")
+    np.testing.assert_array_equal(load_model(tmp_path).predict_proba(X), good.predict_proba(X))
+    assert [p.name for p in path.parent.iterdir()] == ["v1"]
+
+
+def test_failed_move_keeps_the_previous_artifact(data, tmp_path, monkeypatch):
+    """The old artifact is moved away first, and comes back if the new one cannot take its place."""
+    X, y = data
+    good = OOSClassifier(LogisticRegression(), random_state=0).fit(X, y)
+    path = save_model(good, tmp_path, name="m")
+    rename = Path.rename
+
+    def fail_for_the_new_one(self, target):
+        if self.name == "new":
+            raise OSError("disk full")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_for_the_new_one)
+    with pytest.raises(OSError, match="disk full"):
+        save_model(
+            OOSClassifier(LogisticRegression(), random_state=1).fit(X, y), tmp_path, name="m"
+        )
     np.testing.assert_array_equal(load_model(tmp_path).predict_proba(X), good.predict_proba(X))
     assert [p.name for p in path.parent.iterdir()] == ["v1"]
 

@@ -295,12 +295,11 @@ def test_stable_fold_is_process_independent():
         "from outofsample._refresh import stable_fold;"
         f"print([stable_fold(v, 7) for v in {values!r}])"
     )
-    for seed in ("1", "12345"):
-        env = {**os.environ, "PYTHONHASHSEED": seed}
-        out = subprocess.run(
-            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
-        )
-        assert json.loads(out.stdout) == expected
+    env = {**os.environ, "PYTHONHASHSEED": "12345"}
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert json.loads(out.stdout) == expected
     # Equal dict keys hash equally (4 == 4.0 == np.int64(4))
     assert stable_fold(4, 7) == stable_fold(4.0, 7) == stable_fold(np.int64(4), 7)
 

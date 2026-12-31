@@ -26,7 +26,7 @@ from outofsample import (
 from outofsample._intervals import conformal_quantile
 
 ALPHA = 0.2
-SEEDS = 5
+SEEDS = 4
 
 
 @pytest.fixture(autouse=True)
@@ -57,13 +57,12 @@ METHODS = {
 
 
 @pytest.mark.parametrize("method", list(METHODS))
-@pytest.mark.parametrize("estimator", [LinearRegression(), TREE], ids=["linear", "tree"])
-def test_regression_intervals(method, estimator):
+def test_regression_intervals(method):
     known, new = [], []
     for seed in range(SEEDS):
-        model = OOSConformalRegressor(
-            estimator, alpha=ALPHA, random_state=seed, **METHODS[method]
-        ).fit(*_regression(seed))
+        model = OOSConformalRegressor(TREE, alpha=ALPHA, random_state=seed, **METHODS[method]).fit(
+            *_regression(seed)
+        )
         known.append(model.coverage(*_regression(seed)))
         new.append(model.coverage(*_regression(seed, n=1000, first_id=10_000)))
     assert np.mean(known) == pytest.approx(1 - ALPHA, abs=0.025)

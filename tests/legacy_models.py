@@ -127,6 +127,25 @@ MODELS = {
 }
 
 
+# Every model with the ID type that 1.1.0 stored differently, and every ID type with
+# one model per kind of ID map (folds, sub-folds, groups, bags, several steps). Only
+# those models take every way to save
+_KINDS = ("classifier", "grouped", "calibrated_cv", "pu_bagging", "pipeline_calibrated")
+_FORMATS = ("joblib", "pickle", "skops")
+CASES = [
+    *(("datetime_ns", name, fmt) for name in _KINDS for fmt in _FORMATS),
+    *(
+        ("datetime_ns", name, _FORMATS[k % 3])
+        for k, name in enumerate(m for m in MODELS if m not in _KINDS)
+    ),
+    *(
+        (id_type, name, _FORMATS[(i + k) % 3])
+        for i, id_type in enumerate(IDS)
+        if id_type != "datetime_ns"
+        for k, name in enumerate(_KINDS)
+    ),
+]
+
 # Fitted with a mode that later versions do not have
 HYBRID = {
     "calibrated": lambda: oos.OOSCalibratedClassifier(
@@ -156,23 +175,25 @@ def main(out_dir):
     except ImportError:
         pass
     warnings.simplefilter("ignore")
-    for id_type in IDS:
-        for name, (make, _continuous, method) in MODELS.items():
-            X, y = data(id_type, name)
-            model = make().fit(X, y)
-            try:
-                expected = getattr(model, method)(X)
-            except ValueError:
-                # 1.1.0 refused to score its own datetime64[ns] bagging model
+    for id_type, name in dict.fromkeys(case[:2] for case in CASES):
+        make, _continuous, method = MODELS[name]
+        X, y = data(id_type, name)
+        model = make().fit(X, y)
+        try:
+            expected = getattr(model, method)(X)
+        except ValueError:
+            # 1.1.0 refused to score its own datetime64[ns] bagging model
+            continue
+        in_sample = model.last_routing_["n_general"]
+        np.savez(out_dir / f"{id_type}-{name}.npz", pred=expected, in_sample=in_sample)
+        for fmt in formats:
+            if (id_type, name, fmt) not in CASES:
                 continue
-            in_sample = model.last_routing_["n_general"]
-            np.savez(out_dir / f"{id_type}-{name}.npz", pred=expected, in_sample=in_sample)
-            for fmt in formats:
-                target = out_dir / f"{id_type}-{name}-{fmt}"
-                if fmt == "pickle":
-                    joblib.dump(model, target)
-                else:
-                    oos.save_model(model, target, format=fmt)
+            target = out_dir / f"{id_type}-{name}-{fmt}"
+            if fmt == "pickle":
+                joblib.dump(model, target)
+            else:
+                oos.save_model(model, target, format=fmt)
     for name, make in HYBRID.items():
         model = make().fit(*data("int", name))
         for fmt in formats:

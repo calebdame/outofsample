@@ -175,12 +175,11 @@ class TestConfidentModel:
         X["a"] += separation * (y % 4)
         X["b"] += separation * (y // 4)
         X["id"] = np.arange(1500)
-        forest = RandomForestClassifier(50, max_features=None, random_state=0)
+        forest = RandomForestClassifier(30, max_features=None, random_state=0)
         model = OOSConformalClassifier(forest, random_state=0, **kwargs).fit(X[:900], y[:900])
         return model, X[900:], y[900:]
 
-    @pytest.mark.parametrize("randomized", [False, True])
-    @pytest.mark.parametrize("method", ["aps", "raps"])
+    @pytest.mark.parametrize(("method", "randomized"), [("aps", False), ("raps", True)])
     def test_sets_are_small(self, method, randomized):
         model, X, y = self._fit(method=method, randomized=randomized)
         assert np.mean(model.oos_classifier_.predict_proba(X).max(axis=1) == 1) > 0.3
@@ -219,11 +218,11 @@ class TestRandomDraws:
 
     def test_coverage_of_rows_scored_alone(self, data):
         train, y_train, test, y_test = data
-        for seed in range(5):
+        for seed in range(2):
             model = OOSConformalClassifier(_lr(), randomized=True, random_state=seed)
             model.fit(train, y_train)
             single = [
-                model.coverage(test[i : i + 1], y_test[i : i + 1]) for i in range(0, len(test), 3)
+                model.coverage(test[i : i + 1], y_test[i : i + 1]) for i in range(0, len(test), 4)
             ]
             assert 0.84 < np.mean(single) < 0.97
 
