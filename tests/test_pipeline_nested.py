@@ -1,6 +1,7 @@
 """Nested cross-fitting of target-dependent OOSPipeline steps."""
 
 import warnings
+from inspect import signature
 
 import joblib
 import numpy as np
@@ -12,7 +13,7 @@ from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import PredefinedSplit
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.preprocessing import StandardScaler, TargetEncoder
+from sklearn.preprocessing import StandardScaler
 
 from outofsample import (
     OOSCalibratedClassifier,
@@ -22,6 +23,13 @@ from outofsample import (
     load_model,
     save_model,
 )
+
+
+def _target_encoder(**kwargs):
+    pytest.importorskip("sklearn", minversion="1.3")
+    from sklearn.preprocessing import TargetEncoder
+
+    return TargetEncoder(**kwargs)
 
 
 class MeanEncoder(TransformerMixin, BaseEstimator):
@@ -178,7 +186,7 @@ class TestNestedLeakage:
         X = pd.DataFrame({"id": np.arange(300), "city": rng.choice(list("abcdefgh"), 300)})
         y = rng.randint(0, 2, 300)
         pipe = OOSPipeline(
-            [("te", TargetEncoder()), ("clf", LogisticRegression())],
+            [("te", _target_encoder()), ("clf", LogisticRegression())],
             id_col="id",
             cv=3,
             random_state=0,
@@ -254,7 +262,10 @@ class TestNestedPrediction:
         y = rng.randint(0, 2, 120)
         steps = [("kbest", SelectKBest(f_classif, k=2)), ("clf", LogisticRegression())]
         auto = self._fit(steps, X, y)
-        assert auto.nested_from_ is None and auto.fold_chains_ == []
+        if signature(SelectKBest.fit).parameters["y"].default is None:
+            assert auto.nested_from_ is None and auto.fold_chains_ == []
+        else:  # y is a required argument in older scikit-learn versions
+            assert auto.nested_from_ == 0
         forced = self._fit(steps, X, y, nested=True)
         assert forced.nested_from_ == 0 and len(forced.fold_chains_) == 3
         assert forced.predict(X).shape == (120,)
@@ -323,7 +334,7 @@ class TestNestedPersistence:
         pytest.importorskip("skops")
         X, y, _cv = _three_per_category(n_cat=60)
         pipe = OOSPipeline(
-            [("enc", TargetEncoder(random_state=0)), ("clf", LogisticRegression())],
+            [("enc", _target_encoder(random_state=0)), ("clf", LogisticRegression())],
             id_col="id",
             cv=3,
         ).fit(X, y)

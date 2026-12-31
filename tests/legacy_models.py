@@ -1,0 +1,138 @@
+"""Fit every wrapper and save it; run with an earlier outofsample on the path.
+
+Usage: ``PYTHONPATH=<dir with outofsample 1.1.0> python legacy_models.py <out_dir>``.
+``test_legacy_models.py`` loads the result with the current version.
+"""
+
+import sys
+import warnings
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+import outofsample as oos
+
+N = 90
+_DAYS = pd.date_range("2020-01-01", periods=N, freq="D")
+IDS = {
+    "int": np.arange(N),
+    "str": np.array([f"r{i}" for i in range(N)], dtype=object),
+    "datetime_ns": _DAYS.to_numpy().astype("datetime64[ns]"),
+    "datetime_us": _DAYS.to_numpy().astype("datetime64[us]"),
+    "datetime_D": _DAYS.to_numpy().astype("datetime64[D]"),
+    "aware": _DAYS.tz_localize("America/New_York"),
+}
+_COMMON = {"cv": 3, "random_state": 0}
+_LINEAR = LinearRegression()
+
+
+def _quantile_wrapper():
+    return oos.OOSConformalQuantileRegressor(
+        lower_estimator=_LINEAR, upper_estimator=_LINEAR, **_COMMON
+    )
+
+
+def _pu(**kwargs):
+    return oos.OOSPUClassifier(LogisticRegression(), **_COMMON, **kwargs)
+
+
+# name -> (constructor, continuous target?, prediction method)
+MODELS = {
+    "classifier": (lambda: oos.OOSClassifier(LogisticRegression(), **_COMMON), 0, "predict_proba"),
+    "grouped": (
+        lambda: oos.OOSClassifier(LogisticRegression(), group_col="grp", **_COMMON),
+        0,
+        "predict_proba",
+    ),
+    "regressor": (lambda: oos.OOSRegressor(_LINEAR, **_COMMON), 1, "predict"),
+    "calibrated": (
+        lambda: oos.OOSCalibratedClassifier(LogisticRegression(), **_COMMON),
+        0,
+        "predict_proba",
+    ),
+    "calibrated_cv": (
+        lambda: oos.OOSCalibratedClassifier(
+            LogisticRegression(), calibration_cv=2, calibration_method="isotonic", **_COMMON
+        ),
+        0,
+        "predict_proba",
+    ),
+    "conformal": (lambda: oos.OOSConformalRegressor(_LINEAR, **_COMMON), 1, "predict_interval"),
+    "conformal_cv": (
+        lambda: oos.OOSConformalRegressor(_LINEAR, conformal_cv=2, **_COMMON),
+        1,
+        "predict_interval",
+    ),
+    "conformal_set": (
+        lambda: oos.OOSConformalClassifier(LogisticRegression(), **_COMMON),
+        0,
+        "predict_set",
+    ),
+    "cqr": (_quantile_wrapper, 1, "predict_interval"),
+    "pu": (_pu, 0, "predict_proba"),
+    "pu_weighted": (lambda: _pu(method="weighted"), 0, "predict_proba"),
+    "pu_bagging": (
+        lambda: _pu(method="bagging", n_bags=5, bag_size=10),
+        0,
+        "predict_proba",
+    ),
+    "stacking": (
+        lambda: oos.OOSStackingClassifier([("lr", LogisticRegression())], **_COMMON),
+        0,
+        "predict_proba",
+    ),
+    "pipeline": (
+        lambda: oos.OOSPipeline(
+            [("scale", StandardScaler()), ("lr", LogisticRegression())], **_COMMON
+        ),
+        0,
+        "predict_proba",
+    ),
+}
+
+
+def data(id_type, model_name):
+    """Training frame and targets ``(X, y)`` for one saved model."""
+    rng = np.random.RandomState(0)
+    X = pd.DataFrame(rng.randn(N, 3), columns=list("abc"))
+    signal = X["a"].to_numpy() + rng.randn(N)
+    X["id"] = IDS[id_type]
+    if model_name == "grouped":
+        X["grp"] = np.repeat(np.arange(N // 3), 3)
+    return X, signal if MODELS[model_name][1] else (signal > 0).astype(int)
+
+
+def main(out_dir):
+    formats = ["joblib", "pickle"]
+    try:
+        import skops  # noqa: F401
+
+        formats.append("skops")
+    except ImportError:
+        pass
+    warnings.simplefilter("ignore")
+    for id_type in IDS:
+        for name, (make, _continuous, method) in MODELS.items():
+            X, y = data(id_type, name)
+            model = make().fit(X, y)
+            try:
+                expected = getattr(model, method)(X)
+            except ValueError:
+                # 1.1.0 refused to score its own datetime64[ns] bagging model
+                continue
+            in_sample = model.last_routing_["n_general"]
+            np.savez(out_dir / f"{id_type}-{name}.npz", pred=expected, in_sample=in_sample)
+            for fmt in formats:
+                target = out_dir / f"{id_type}-{name}-{fmt}"
+                if fmt == "pickle":
+                    joblib.dump(model, target)
+                else:
+                    oos.save_model(model, target, format=fmt)
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))
