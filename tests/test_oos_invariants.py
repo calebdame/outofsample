@@ -21,6 +21,7 @@ from outofsample import (
     OOSRegressor,
     OOSTransformer,
 )
+from outofsample._calibration import fit_single_calibrator
 
 
 @pytest.fixture(autouse=True)
@@ -116,9 +117,9 @@ def test_cross_calibrators_exclude_own_fold():
     y_oos = y[np.concatenate(model.oos_classifier_.oos_index_)]
     for fold, (method, cal) in enumerate(model.calibrators_):
         mask = oos["fold_indices"] != fold
-        ref = LogisticRegression(max_iter=1000).fit(oos["probabilities"][mask, 1:2], y_oos[mask])
+        _, ref = fit_single_calibrator(oos["probabilities"][mask, 1], y_oos[mask], "platt")
         assert method == "platt"
-        np.testing.assert_allclose(cal.coef_, ref.coef_)
+        np.testing.assert_allclose(cal[0], ref[0])
 
 
 def test_cross_conformal_quantile_excludes_own_fold():
