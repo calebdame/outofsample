@@ -19,6 +19,7 @@ caching the training data:
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 from typing import Any
@@ -247,6 +248,28 @@ def refresh_impl(
 ) -> Any:
     """Shared implementation of ``refresh`` (see ``OOSClassifier.refresh``)."""
     check_is_fitted(est)
+    # Refreshed on a copy, so that an error (e.g. a failing estimator) leaves
+    # the model as it was. Fitted models are replaced, never changed in place
+    work = object.__new__(type(est))
+    vars(work).update(vars(est))
+    for name in ("models_", "id_to_fold_", "group_to_fold_", "_train_digests_"):
+        if getattr(est, name, None) is not None:
+            setattr(work, name, copy.copy(getattr(est, name)))
+    _refresh(work, X, y, ids=ids, strategy=strategy, fit_params=fit_params)
+    vars(est).update(vars(work))
+    return est
+
+
+def _refresh(
+    est: Any,
+    X: Any,
+    y: Any,
+    *,
+    ids: Any | None,
+    strategy: str,
+    fit_params: dict[str, Any],
+) -> None:
+    """Refresh ``est`` in place; a failure leaves it half updated."""
     if strategy not in STRATEGIES:
         raise ValueError(f"strategy must be one of {STRATEGIES}, got {strategy!r}")
     if not getattr(est, "_oos_complete_", False):
@@ -318,7 +341,7 @@ def refresh_impl(
         "general_refit": general_refit,
     }
     if not general_refit:
-        return est  # nothing changed
+        return  # nothing changed
 
     for k in refit:
         if len(desired[k]) == 0:
@@ -378,7 +401,6 @@ def refresh_impl(
     update_id_source(est, rows)
 
     est._refresh_outputs(X_features, y_arr, fold_rows)
-    return est
 
 
 def refresh_unsupported(est: Any) -> None:

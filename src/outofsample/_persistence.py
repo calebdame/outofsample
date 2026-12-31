@@ -25,7 +25,9 @@ from __future__ import annotations
 import datetime
 import json
 import platform
+import re
 import shutil
+import tempfile
 from collections.abc import Iterable
 from importlib import metadata
 from pathlib import Path
@@ -139,6 +141,14 @@ _AUTO_TRUSTED_TYPES = frozenset(
 )
 _AUTO_TRUSTED_PREFIX = "outofsample."
 
+# Files and directories save_model writes into an artifact directory
+_ARTIFACT_NAME = re.compile(
+    r"metadata\.json|bag_data\.npz|(id_map|group_map)\.npz"
+    r"|(id_map|group_map|cv|random_state|fold_\d+|general_model|state|bags|bag_ids|fold_chains)"
+    r"\.(joblib|skops)"
+    r"|inner|inner_upper|propensity|final|step_\d+|residual_predictor(_upper|_lower)?"
+)
+
 # Marker for dicts re-encoded as key/value sequences (skops only supports
 # dict keys of type str, int, float, bool or None)
 _DICT_MARKER = "__outofsample_dict__"
@@ -167,10 +177,7 @@ class _Store:
         return self.path(directory, stem).exists()
 
     def dump(self, obj: Any, directory: Path, stem: str) -> None:
-        """Write ``obj`` and remove a stale file of the other serializer."""
-        for other in SERIALIZERS:
-            if other != self.serializer:
-                (directory / f"{stem}.{other}").unlink(missing_ok=True)
+        """Write ``obj`` to ``<stem>.<serializer>``."""
         if self.serializer == "joblib":
             joblib.dump(obj, self.path(directory, stem))
         else:
@@ -248,9 +255,36 @@ def save_model(
         version = "v1"
 
     save_dir = Path(path) / name / version
-    save_dir.mkdir(parents=True, exist_ok=True)
-    _save_any(model, save_dir, store)
+    save_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Written completely before the previous artifact is touched, so a failed
+    # save leaves that one as it was
+    with tempfile.TemporaryDirectory(prefix=".saving-", dir=save_dir.parent) as tmp:
+        new_dir = Path(tmp) / "new"
+        new_dir.mkdir()
+        _save_any(model, new_dir, store)
+        if save_dir.exists():
+            _keep_other_files(save_dir, new_dir)
+            old_dir = Path(tmp) / "old"
+            save_dir.rename(old_dir)
+            try:
+                new_dir.rename(save_dir)
+            except OSError:
+                old_dir.rename(save_dir)
+                raise
+        else:
+            new_dir.rename(save_dir)
     return save_dir
+
+
+def _keep_other_files(old_dir: Path, new_dir: Path) -> None:
+    """Copy files that ``save_model`` did not write (e.g. notes) to the new artifact."""
+    for item in old_dir.iterdir():
+        if _ARTIFACT_NAME.fullmatch(item.name) or (new_dir / item.name).exists():
+            continue
+        if item.is_dir():
+            shutil.copytree(item, new_dir / item.name, symlinks=True)
+        else:
+            shutil.copy2(item, new_dir / item.name, follow_symlinks=False)
 
 
 def load_model(
@@ -446,6 +480,17 @@ def _load_any(base: Path, store: _Store) -> Any:
     return loaders[wrapper](base, store)
 
 
+def _write_json(path: Path, content: dict[str, Any]) -> None:
+    """Write JSON, with numpy scalars as the Python numbers they stand for."""
+
+    def to_python(value: Any) -> Any:
+        if isinstance(value, np.generic):
+            return value.item()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+    path.write_text(json.dumps(content, indent=2, default=to_python))
+
+
 def _write_wrapper_meta(save_dir: Path, wrapper: str, store: _Store) -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
     meta = {
@@ -453,8 +498,7 @@ def _write_wrapper_meta(save_dir: Path, wrapper: str, store: _Store) -> None:
         "serializer": store.serializer,
         "environment": _environment_metadata(),
     }
-    with (save_dir / "metadata.json").open("w") as fh:
-        json.dump(meta, fh, indent=2)
+    _write_json(save_dir / "metadata.json", meta)
 
 
 def _collect_attrs(model: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -469,12 +513,16 @@ def _collect_attrs(model: Any, names: tuple[str, ...]) -> dict[str, Any]:
 def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     """Save a base OOS wrapper into ``save_dir``."""
     save_dir.mkdir(parents=True, exist_ok=True)
+    # Generators have no JSON form
+    stored_random_state = not isinstance(model.random_state, (int, np.integer, type(None)))
+    if stored_random_state:
+        store.dump(model.random_state, save_dir, "random_state")
 
     meta: dict[str, Any] = {
         "estimator_type": _get_estimator_type(model),
         "id_col": model.id_col,
         "cv": model.cv if isinstance(model.cv, int) else None,
-        "random_state": model.random_state,
+        "random_state": None if stored_random_state else model.random_state,
         "stratified": model.stratified,
         "group_col": model.group_col,
         "strict": model.strict,
@@ -497,25 +545,20 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
             "general_digest": model._general_digest_,
         }
 
-    with (save_dir / "metadata.json").open("w") as fh:
-        json.dump(meta, fh, indent=2)
+    _write_json(save_dir / "metadata.json", meta)
 
     # ID → fold mapping as compact arrays (JSON would explode for large data)
     folds_arr = np.array(list(model.id_to_fold_.values()), dtype=np.int32)
     packed = _pack_ids(list(model.id_to_fold_.keys()))
     if packed is not None:
         np.savez_compressed(save_dir / "id_map.npz", folds=folds_arr, **packed)
-        _remove_stems(save_dir, "id_map")
     else:
         # IDs such as tuples or UUIDs have no lossless numpy form; a
         # string fallback would silently stop matching at predict time and
         # route every training row to the general model (in-sample)
         store.dump(dict(model.id_to_fold_), save_dir, "id_map")
-        (save_dir / "id_map.npz").unlink(missing_ok=True)
 
     # Group -> fold map (group_col models), needed by refresh()
-    (save_dir / "group_map.npz").unlink(missing_ok=True)
-    _remove_stems(save_dir, "group_map")
     group_map = getattr(model, "group_to_fold_", None)
     if group_map is not None:
         g_folds = np.array(list(group_map.values()), dtype=np.int32)
@@ -528,12 +571,8 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
     # Custom CV splitter
     if not isinstance(model.cv, int):
         store.dump(model.cv, save_dir, "cv")
-    else:
-        _remove_stems(save_dir, "cv")
 
-    # Fold models (files of an earlier save with more folds are removed)
-    for stale in save_dir.glob("fold_*.*"):
-        stale.unlink()
+    # Fold models
     for i, m in enumerate(model.models_):
         store.dump(m, save_dir, f"fold_{i}")
 
@@ -555,6 +594,10 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     elif cv_param is None:
         cv_param = 5
 
+    random_state = meta.get("random_state")
+    if store.exists(base, "random_state"):
+        random_state = store.load(base, "random_state")
+
     # Load general model to get the base estimator
     general_model = store.load(base, "general_model")
 
@@ -563,7 +606,7 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
             estimator=clone(general_model),
             id_col=meta.get("id_col", "id"),
             cv=cv_param,
-            random_state=meta.get("random_state"),
+            random_state=random_state,
             group_col=meta.get("group_col"),
             strict=meta.get("strict", True),
         )
@@ -573,7 +616,7 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
             estimator=clone(general_model),
             id_col=meta.get("id_col", "id"),
             cv=cv_param,
-            random_state=meta.get("random_state"),
+            random_state=random_state,
             stratified=meta.get("stratified", False),
             group_col=meta.get("group_col"),
             strict=meta.get("strict", True),
@@ -682,13 +725,8 @@ def _save_conformal(model: Any, save_dir: Path, store: _Store) -> None:
     _write_wrapper_meta(save_dir, "OOSConformalRegressor", store)
     _save_base(model.oos_regressor_, save_dir / "inner", store)
     for attr in _CONFORMAL_RESIDUAL_PREDICTORS:
-        pred_dir = save_dir / attr.rstrip("_")
         if hasattr(model, attr):
-            _save_base(getattr(model, attr), pred_dir, store)
-        elif pred_dir.exists():
-            # Left over from an earlier save to the same path; loading it
-            # would attach a residual predictor this model does not have
-            shutil.rmtree(pred_dir)
+            _save_base(getattr(model, attr), save_dir / attr.rstrip("_"), store)
     params = {k: v for k, v in model.get_params(deep=False).items() if k != "estimator"}
     state = {"params": params, "attrs": _collect_attrs(model, _CONFORMAL_ATTRS)}
     store.dump(state, save_dir, "state")
@@ -772,7 +810,6 @@ def _save_pu(model: Any, save_dir: Path, store: _Store) -> None:
         packed = _pack_ids(row_id_list)
         if packed is not None:
             np.savez_compressed(save_dir / "bag_data.npz", oob=model._bag_oob_, **packed)
-            _remove_stems(save_dir, "bag_ids")
         else:
             np.savez_compressed(save_dir / "bag_data.npz", oob=model._bag_oob_)
             store.dump(row_id_list, save_dir, "bag_ids")
@@ -829,7 +866,6 @@ def _save_pipeline(model: Any, save_dir: Path, store: _Store) -> None:
     }
     store.dump(state, save_dir, "state")
     # Per-fold transformer chains of nested cross-fitting (plain estimators)
-    _remove_stems(save_dir, "fold_chains")
     if getattr(model, "fold_chains_", None):
         store.dump(model.fold_chains_, save_dir, "fold_chains")
     for i, (_name, transformer) in enumerate(model.transformers_):
@@ -909,12 +945,6 @@ def _read_serializer(base: Path) -> str:
     if serializer not in SERIALIZERS:
         raise ValueError(f"Unknown serializer in metadata: {serializer!r}")
     return serializer
-
-
-def _remove_stems(directory: Path, stem: str) -> None:
-    """Remove ``<stem>.joblib`` / ``<stem>.skops`` left over from an earlier save."""
-    for serializer in SERIALIZERS:
-        (directory / f"{stem}.{serializer}").unlink(missing_ok=True)
 
 
 def _untrusted_types_in(base: Path) -> list[str]:
