@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, average_precision_score, log_loss, roc_auc_score
 
 from outofsample import OOSClassifier, OOSRegressor
 
@@ -263,3 +263,57 @@ class TestCallableScoring:
         model = OOSClassifier(LogisticRegression(), id_col="id", cv=3, scoring={"x": 3})
         with pytest.raises(TypeError, match="metric function"):
             model.fit(X, y)
+
+
+class TestSklearnNames:
+    """Names of scikit-learn scorers give the values of the scorers."""
+
+    @pytest.mark.parametrize("n_classes", [2, 3])
+    @pytest.mark.parametrize("name", ["average_precision", "neg_brier_score", "neg_log_loss"])
+    def test_probability_metrics(self, name, n_classes):
+        rng = np.random.RandomState(0)
+        X = rng.randn(400, n_classes)
+        labels = np.array(["x", "y", "z"])[(X + rng.randn(400, n_classes)).argmax(axis=1)]
+        model = OOSClassifier(LogisticRegression(), id_col=None, cv=4, scoring=name)
+        got = model.fit(X, labels).cv_results_["overall"][name]
+        probs = model.predict_proba(X)
+        truth = labels[:, None] == model.classes_
+        expected = {
+            "average_precision": lambda: average_precision_score(
+                truth[:, 1] if n_classes == 2 else truth, probs[:, 1] if n_classes == 2 else probs
+            ),
+            "neg_brier_score": lambda: (
+                -((probs - truth) ** 2).sum(axis=1).mean() / (2 if n_classes == 2 else 1)
+            ),
+            "neg_log_loss": lambda: -log_loss(labels, probs),
+        }[name]()
+        assert got == pytest.approx(expected)
+
+    def test_rmse(self, regression_data):
+        X, y = regression_data
+        model = OOSRegressor(LinearRegression(), cv=3, scoring="neg_root_mean_squared_error")
+        got = model.fit(X, y).cv_results_["overall"]["neg_root_mean_squared_error"]
+        assert got == pytest.approx(-np.sqrt(np.mean((y - model.predict(X)) ** 2)))
+
+    def test_defaults_judge_probabilities(self):
+        rng = np.random.RandomState(0)
+        X = rng.randn(300, 3)
+        for y in (X[:, 0] > 0).astype(int), X.argmax(axis=1):
+            model = OOSClassifier(LogisticRegression(), id_col=None, cv=3).fit(X, y)
+            overall = model.cv_results_["overall"]
+            assert overall["neg_log_loss"] == pytest.approx(-log_loss(y, model.predict_proba(X)))
+            if len(model.classes_) == 2:
+                auc = roc_auc_score(y, model.predict_proba(X)[:, 1])
+                assert overall["roc_auc"] == pytest.approx(auc)
+            else:
+                assert "roc_auc" not in overall
+
+    def test_defaults_do_not_warn_for_a_fold_with_one_class(self):
+        X = np.random.RandomState(0).randn(180, 2)
+        y = np.r_[np.zeros(120, int), np.ones(60, int)]
+        cv = [(np.setdiff1d(np.arange(180), t), t) for t in np.array_split(np.arange(180), 6)]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model = OOSClassifier(LogisticRegression(), id_col=None, cv=cv).fit(X, y)
+        assert not [w for w in caught if "roc" in str(w.message).lower()]
+        assert all("roc_auc" not in fold for fold in model.cv_results_["folds"])

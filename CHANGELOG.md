@@ -7,6 +7,8 @@
 - `n_jobs` in every wrapper, `OOSPipeline` and `predict_oos`: fits the fold models in threads, with the same results. The default is one after the other
 - `TimeFolds(time_col, n_splits, gap=None, window=None)`, for `cv`: folds in time order. Each row is scored by a model trained on earlier rows only, new rows by the model that fits their time, and rows without earlier data get NaN and a warning. Works in every wrapper except `OOSPUClassifier`. `routing_report` and `last_routing_` have the new entry `n_unscored`
 - `OOSSearch`: grid or random search inside every fold, so that out-of-sample scores include the cost of the search. Reports the honest score next to the usual optimistic one and the parameters of every fold. Works around estimators, calibrated and conformal wrappers and `OOSPipeline`, and as the last step of `OOSPipeline`
+- Metric names `average_precision`, `neg_brier_score` and `neg_root_mean_squared_error`
+- `conditional_coverage(by=...)` accepts a column of `X` that is not a feature of the model, or an array with one value per row
 
 ### Fixed
 
@@ -39,6 +41,7 @@
 - `group_col` works with IDs that occur in several groups: these groups share a fold. `fit` used to refuse such data
 - `interval_method="cv_plus"` scores training rows with the model that held them out. It used all fold models, most of which were trained on the row, so the coverage on training data was up to 1.0
 - `calibration_method="auto"` chooses one method on the pooled out-of-sample scores and uses it in every fold. It chose per calibrator, so the folds could use different methods and `best_calibration_method_` named only one of them
+- `OOSConformalQuantileRegressor` uses the lower and upper quantile predictions in order where the two models cross. Such rows got an interval of width 0
 
 ### Changed
 
@@ -71,6 +74,8 @@
 - `OOSCalibratedClassifier` warns when a calibrator has fewer than 25 rows of the rarest class (100 for isotonic and Venn-ABERS). The calibrators of the folds then differ by chance, and the training rows are ranked worse than by the raw scores. The README has the size of the effect
 - An unknown `calibration_method`, and `"venn-abers"` with more than two classes, raise before the models are fitted
 - `get_oos_predictions()` returns a DataFrame with the columns `id`, `fold`, `prediction` and `probability_<class>`, in the order of the training data and with its index. It was a dict of arrays (`ids`, `fold_indices`, `predictions`, `probabilities`), and the base wrappers returned it in fold order, so that it silently did not line up with `y`
+- `cv_results_` of classifiers has `neg_log_loss` and, for binary targets, `roc_auc` by default
+- Clear errors for a missing `estimator`, several group columns, a group splitter without `group_col`, Polars frames and an empty `X`
 
 ## 1.1.0 (2026-12-04)
 

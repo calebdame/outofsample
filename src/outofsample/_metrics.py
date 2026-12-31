@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     balanced_accuracy_score,
     f1_score,
     log_loss,
@@ -44,6 +45,7 @@ _PRED_METRICS: dict[str, Any] = {
     "r2": lambda yt, yp, _c, _a: r2_score(yt, yp),
     "neg_mean_squared_error": lambda yt, yp, _c, _a: -mean_squared_error(yt, yp),
     "neg_mean_absolute_error": lambda yt, yp, _c, _a: -mean_absolute_error(yt, yp),
+    "neg_root_mean_squared_error": lambda yt, yp, _c, _a: -(mean_squared_error(yt, yp) ** 0.5),
 }
 
 
@@ -55,13 +57,33 @@ def _roc_auc(yt: np.ndarray, yprob: np.ndarray, classes: Any, multi_class: str) 
     return roc_auc_score(yt, yprob, multi_class=multi_class, labels=classes)
 
 
+def _average_precision(yt: np.ndarray, yprob: np.ndarray, classes: Any) -> float:
+    if len(classes) == 2:
+        return average_precision_score(yt == classes[1], yprob[:, 1])
+    present = [j for j, c in enumerate(classes) if np.any(yt == c)]
+    return float(np.mean([average_precision_score(yt == classes[j], yprob[:, j]) for j in present]))
+
+
+def _brier(yt: np.ndarray, yprob: np.ndarray, classes: Any) -> float:
+    if len(classes) == 2:
+        return float(np.mean((yprob[:, 1] - (yt == classes[1])) ** 2))
+    return float(np.mean(((yprob - (yt[:, None] == np.asarray(classes))) ** 2).sum(axis=1)))
+
+
 _PROB_METRICS: dict[str, Any] = {
+    "average_precision": lambda yt, yprob, c, _a: _average_precision(yt, yprob, c),
+    "neg_brier_score": lambda yt, yprob, c, _a: -_brier(yt, yprob, c),
     "log_loss": lambda yt, yprob, c, _a: log_loss(yt, yprob, labels=c),
     "neg_log_loss": lambda yt, yprob, c, _a: -log_loss(yt, yprob, labels=c),
     "roc_auc": lambda yt, yprob, c, _a: _roc_auc(yt, yprob, c, "ovr"),
     "roc_auc_ovr": lambda yt, yprob, c, _a: _roc_auc(yt, yprob, c, "ovr"),
     "roc_auc_ovo": lambda yt, yprob, c, _a: _roc_auc(yt, yprob, c, "ovo"),
 }
+
+
+#: Default metric: ROC AUC for binary targets, nothing for more classes, where it
+#: would need one sort per class
+_BINARY_AUC = "roc_auc (binary)"
 
 
 def resolve_scoring(
@@ -139,6 +161,8 @@ def _default_metrics(is_classifier: bool) -> dict[str, str]:
             "f1": "f1_weighted",
             "precision": "precision_weighted",
             "recall": "recall_weighted",
+            "roc_auc": _BINARY_AUC,
+            "neg_log_loss": "neg_log_loss",
         }
     return {
         "r2": "r2",
@@ -267,6 +291,9 @@ def _compute_metric(
     if name in _PRED_METRICS:
         return _PRED_METRICS[name](y_true, y_pred, classes, avg_kw)
 
+    if name == _BINARY_AUC:
+        both = classes is not None and len(classes) == 2 and len(np.unique(y_true)) == 2
+        name = "roc_auc" if both else name
     if y_prob is not None and name in _PROB_METRICS:
         return _PROB_METRICS[name](y_true, y_prob, classes, avg_kw)
 

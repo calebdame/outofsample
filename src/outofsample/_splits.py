@@ -78,5 +78,13 @@ def list_splits(splitter: Any, X: Any, y: Any, groups: Any) -> list[tuple[np.nda
     Splitters of other packages may not have a ``groups`` argument.
     """
     if groups is None:
-        return list(splitter.split(X, y))
+        try:
+            return list(splitter.split(X, y))
+        except ValueError as err:
+            if "groups" not in str(err):
+                raise
+            raise ValueError(
+                f"cv={type(splitter).__name__} needs groups. Name the group column with "
+                "group_col=..., and pass X with that column."
+            ) from err
     return list(splitter.split(X, y, groups=groups))

@@ -290,6 +290,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         Returns:
             self
         """
+        if self.estimator is None:
+            raise TypeError(
+                "estimator is missing. Pass a scikit-learn estimator as the first argument."
+            )
         reset_fitted_state(self)
         # Separate features, IDs and groups
         rows = fit_rows(self, X, ids)

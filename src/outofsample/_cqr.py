@@ -75,6 +75,11 @@ def _quantile_params(estimator: Any, quantile: float, quantile_param: str | None
     return {prefix + k: v for k, v in params.items()}
 
 
+def _ordered(q_lo: np.ndarray, q_hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The quantile predictions in order. Two separate models can cross."""
+    return np.minimum(q_lo, q_hi), np.maximum(q_lo, q_hi)
+
+
 class OOSConformalQuantileRegressor(
     WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator
 ):
@@ -322,8 +327,9 @@ class OOSConformalQuantileRegressor(
         lo_oos = self.lower_regressor_._oos_by_fold()
         hi_oos = self.upper_regressor_._oos_by_fold()
         y_oos = np.asarray(y_arr[oos_index], dtype=float)
-        lower_scores = lo_oos["predictions"] - y_oos
-        upper_scores = y_oos - hi_oos["predictions"]
+        q_lo, q_hi = _ordered(lo_oos["predictions"], hi_oos["predictions"])
+        lower_scores = q_lo - y_oos
+        upper_scores = y_oos - q_hi
         self._score_fold_indices_ = lo_oos["fold_indices"]
         self.lower_scores_ = lower_scores
         self.upper_scores_ = upper_scores
@@ -388,8 +394,9 @@ class OOSConformalQuantileRegressor(
         check_is_fitted(self)
         if alpha is not None and (isinstance(alpha, bool) or not 0 < alpha < 1):
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-        q_lo = self.lower_regressor_.predict(X, ids=ids)
-        q_hi = self.upper_regressor_.predict(X, ids=ids)
+        q_lo, q_hi = _ordered(
+            self.lower_regressor_.predict(X, ids=ids), self.upper_regressor_.predict(X, ids=ids)
+        )
 
         if alpha is None or alpha == self.alpha:
             if self.symmetric:
@@ -411,7 +418,8 @@ class OOSConformalQuantileRegressor(
         m_hi = m_lo if self.symmetric else _route(*margins[1])
         lower = q_lo - m_lo
         upper = q_hi + m_hi
-        # Crossing quantile models with a negative margin can invert the band
+        # A negative margin can be larger than half the band. No value scores low
+        # enough then, and the narrowest interval stands for the empty one
         crossed = lower > upper
         if np.any(crossed):
             mid = (lower[crossed] + upper[crossed]) / 2

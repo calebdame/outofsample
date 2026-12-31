@@ -75,7 +75,7 @@ def conditional_coverage(
     y: Any,
     *,
     ids: Any | None = None,
-    by: str | None = None,
+    by: Any = None,
     bins: int = 10,
     alpha: float | None = None,
 ) -> pd.DataFrame:
@@ -94,7 +94,9 @@ def conditional_coverage(
             ``"prediction"``; ``"prediction"`` bins by the point
             prediction; ``"difficulty"`` bins by predicted residual
             magnitude (requires a fitted residual predictor); a column
-            name bins by that feature.
+            name bins by that column of X, which does not have to be a
+            feature of the model; an array or Series with one value per row
+            bins by these values.
         bins: Number of quantile bins for numeric variables. A variable with
             at most this many distinct values gets one bin per value.
             Categorical variables bin by category.
@@ -107,6 +109,14 @@ def conditional_coverage(
         values of a numeric variable form the last bin, with NaN edges.
     """
     y_arr = validate_target(y, single_output_for=type(model).__name__)
+    if not (by is None or isinstance(by, (str, int))):
+        by = np.asarray(by)
+        if by.shape != (len(y_arr),):
+            raise ValueError(
+                f"by must have one value per row, got shape {by.shape} for {len(y_arr)} rows"
+            )
+    elif by not in (None, "prediction", "difficulty") and _is_extra_column(model, X, by):
+        by, X = X[by].to_numpy(), X.drop(columns=[by])
     intervals = model.predict_interval(X, ids=ids, alpha=alpha)
     covered = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
     widths = intervals[:, 1] - intervals[:, 0]
@@ -155,8 +165,22 @@ def conditional_coverage(
     return pd.DataFrame(rows)
 
 
-def _resolve_by(model: Any, X: Any, ids: Any | None, by: str | None) -> np.ndarray:
+def _is_extra_column(model: Any, X: Any, by: Any) -> bool:
+    """True for a column that the model does not know."""
+    if not isinstance(X, pd.DataFrame) or by not in X.columns:
+        return False
+    names = getattr(model, "feature_names_in_", None)
+    if names is None:
+        return False
+    time_col = getattr(getattr(model, "cv", None), "time_col", None)
+    used = {model.id_col, model.group_col, getattr(model, "mondrian", None), time_col}
+    return by not in used and by not in names
+
+
+def _resolve_by(model: Any, X: Any, ids: Any | None, by: Any) -> np.ndarray:
     """Resolve the conditioning variable (see ``conditional_coverage``)."""
+    if isinstance(by, np.ndarray):
+        return by
     if by is None:
         by = model.mondrian if getattr(model, "mondrian", None) is not None else "prediction"
     if by == "prediction":
