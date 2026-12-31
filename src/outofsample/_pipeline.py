@@ -12,7 +12,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._routing import migrate_pipeline_state
 from ._rows import fit_rows, predict_rows, with_group_column
-from ._sklearn import merge_sample_weight
+from ._sklearn import add_new_parameters, merge_sample_weight
 
 
 class _StepPipeline(Pipeline):
@@ -87,6 +87,8 @@ class OOSPipeline(_BaseComposition):
         stratified: Use stratified folds for classifiers.
         scoring: Metrics for the final estimator.
         strict: See ``OOSClassifier``.
+        n_jobs: Number of folds fitted at the same time, in threads. None keeps
+            the setting of the final step.
 
     Attributes:
         final_estimator_: The fitted OOS wrapper. Its fold models are
@@ -120,6 +122,7 @@ class OOSPipeline(_BaseComposition):
         stratified: bool = True,
         scoring: str | list[str] | dict[str, Any] | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         self.steps = steps
         self.id_col = id_col
@@ -129,6 +132,7 @@ class OOSPipeline(_BaseComposition):
         self.stratified = stratified
         self.scoring = scoring
         self.strict = strict
+        self.n_jobs = n_jobs
 
     # ------------------------------------------------------------------
     # scikit-learn API
@@ -164,6 +168,7 @@ class OOSPipeline(_BaseComposition):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        add_new_parameters(self)
         migrate_pipeline_state(self)
 
     def __sklearn_is_fitted__(self) -> bool:
@@ -261,6 +266,8 @@ class OOSPipeline(_BaseComposition):
             "group_col": self.group_col,
             "strict": self.strict,
         }
+        if self.n_jobs is not None:
+            shared["n_jobs"] = self.n_jobs
         if not (isinstance(last, _OOSBase) or _is_oos_composite(last)):
             return OOSModel(chain(last), stratified=self.stratified, scoring=self.scoring, **shared)
 

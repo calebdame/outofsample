@@ -883,6 +883,7 @@ _PIPELINE_PARAMS = (
     "stratified",
     "scoring",
     "strict",
+    "n_jobs",
 )
 
 

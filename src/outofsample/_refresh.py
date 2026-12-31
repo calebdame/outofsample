@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import datetime
 import hashlib
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,7 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
+from ._parallel import run_tasks
 from ._routing import id_keys
 from ._rows import predict_rows, update_id_source
 from ._validation import (
@@ -371,23 +373,26 @@ def _refresh(
         est.models_.append(est.general_model_)
         est._train_digests_.append(est._general_digest_)
 
-    for k in refit:
+    def fit_model(rows: np.ndarray | None) -> Any:
+        X_train, target, params = X_features, y_arr, fit_params
+        if rows is not None:
+            X_train = X_features.iloc[rows]
+            target = None if y_arr is None else y_arr[rows]
+            params = slice_fit_params(fit_params, n, rows)
         model = clone(est.estimator)
-        train = desired[k]
-        params = slice_fit_params(fit_params, n, train)
-        if supervised:
-            assert y_arr is not None
-            model.fit(X_features.iloc[train], y_arr[train], **params)
+        if target is None:
+            model.fit(X_train, **params)
         else:
-            model.fit(X_features.iloc[train], **params)
+            model.fit(X_train, target, **params)
+        return model
+
+    est.general_model_, *models = run_tasks(
+        [partial(fit_model, None), *(partial(fit_model, desired[k]) for k in refit)],
+        getattr(est, "n_jobs", None),
+    )
+    for k, model in zip(refit, models, strict=True):
         est.models_[k] = model
         est._train_digests_[k] = desired_digest[k]
-
-    est.general_model_ = clone(est.estimator)
-    if supervised:
-        est.general_model_.fit(X_features, y_arr, **fit_params)
-    else:
-        est.general_model_.fit(X_features, **fit_params)
     est._general_digest_ = general_digest
 
     # Routing maps: known IDs/groups keep their fold, new ones are added

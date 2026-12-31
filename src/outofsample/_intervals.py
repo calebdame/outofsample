@@ -185,6 +185,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         cv: Number of folds or a scikit-learn CV splitter.
         random_state: Seed for fold splitting.
         verbose: Verbosity level.
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other.
         scoring: Metrics to compute on OOS folds.
         alpha: Miscoverage rate. Default 0.1 gives 90% prediction intervals.
         conformal_cv: Calibration strategy for residual quantiles:
@@ -233,6 +235,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         mondrian: str | None = None,
         mondrian_bins: int = 10,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the conformal regressor.
 
@@ -314,6 +317,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         self.mondrian = mondrian
         self.mondrian_bins = mondrian_bins
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_regressor_") and self.oos_regressor_.__sklearn_is_fitted__()
@@ -432,6 +436,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             scoring=self.scoring,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         self.oos_regressor_.fit(X_inner, y_arr, ids=ids, **fit_params)
 
@@ -730,6 +735,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             random_state=self.random_state,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         predictor.fit(X, residual_target, ids=ids)
         setattr(self, attr_name, predictor)

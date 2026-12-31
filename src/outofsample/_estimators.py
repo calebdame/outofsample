@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import numbers
 import warnings
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
+from ._parallel import run_tasks
 from ._prediction import align_output, dispatch_predict, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import (
@@ -38,7 +40,7 @@ from ._routing import (
 )
 from ._rows import fit_rows, predict_rows, route_rows
 from ._sklearn import WrapperTagsMixin, if_estimator_has, merge_sample_weight
-from ._splits import check_cv
+from ._splits import check_cv, list_splits
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -106,6 +108,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         scoring: str | list[str] | dict[str, Any] | None = None,
         group_col: str | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the OOS base estimator.
 
@@ -119,6 +122,8 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             stratified: Use StratifiedKFold for classification targets
                 (or StratifiedGroupKFold when group_col is set).
             verbose: 0 = silent, 1 = progress bar (requires tqdm).
+            n_jobs: Number of folds fitted at the same time, in threads (-1: all
+                cores). None fits them one after the other.
             scoring: Metrics to compute: a metric name, a list of names, a dict
                 mapping display names to names or to metric functions
                 ``f(y_true, y_pred) -> float``, or None for defaults. sklearn
@@ -148,6 +153,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         self.scoring = scoring
         self.group_col = group_col
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "general_model_")
@@ -233,7 +239,6 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         y: Any,
         *,
         ids: Any | None = None,
-        _fold_features: list[tuple[Any, Any]] | None = None,
         **fit_params: Any,
     ):
         """Shared fit implementation for classifier and regressor.
@@ -242,12 +247,6 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             X: Training data, optionally containing the ID column.
             y: Target values.
             ids: Explicit ID array when X does not contain an ID column.
-            _fold_features: Private hook for nested cross-fitting
-                (``OOSPipeline``): one ``(X_train, X_oos)`` pair of feature
-                frames per fold, in the row order of the fold's
-                ``train_idx`` / ``oos_idx``. Fold model ``k`` is trained on
-                and scores these instead of slices of ``X``; the general
-                model is still trained on ``X``.
             **fit_params: Passed through to the underlying estimator's fit.
 
         Returns:
@@ -289,81 +288,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         # slicing it directly preserves feature names and avoids a full copy
         n_samples = len(X_features)
 
-        # Prepare iteration
-        if split_groups is not None:
-            iterator = splitter.split(X_features, y_arr, groups=split_groups)
-        else:
-            iterator = splitter.split(X_features, y_arr)
-
-        if self.verbose >= 1:
-            try:
-                from tqdm import tqdm
-
-                total = splitter.get_n_splits(X_features, y_arr)
-                iterator = tqdm(iterator, total=total, desc="Training folds")
-            except ImportError:
-                pass
-
-        # Train fold models
-        self.models_ = []
-        self.id_to_fold_ = {}
-        self.oos_ids_ = []
-        self.oos_index_ = []
-        self.train_ids_ = []
-
-        per_fold_metrics: list[dict[str, Any]] = []
-        all_true: list[np.ndarray] = []
-        all_pred: list[np.ndarray] = []
-        all_prob: list[np.ndarray] = []
-        train_indices: list[np.ndarray] = []
-
-        for fold, (train_idx, oos_idx) in enumerate(iterator):
-            train_indices.append(np.asarray(train_idx))
-            model = clone(self.estimator)
-            if _fold_features is not None:
-                # Nested cross-fitting: fold-specific features, labelled like X
-                X_train, X_oos = (
-                    pd.DataFrame(np.asarray(f), columns=X_features.columns)
-                    for f in _fold_features[fold]
-                )
-            else:
-                # Use DataFrame slicing to preserve feature names for estimators that care
-                X_train = X_features.iloc[train_idx]
-                X_oos = X_features.iloc[oos_idx]
-            # Per-sample fit params (e.g. sample_weight) are sliced to the fold
-            fold_fit_params = slice_fit_params(fit_params, n_samples, train_idx)
-            model.fit(X_train, y_arr[train_idx], **fold_fit_params)
-            self.models_.append(model)
-
-            fold_train_ids = id_array[train_idx]
-            fold_oos_ids = id_array[oos_idx]
-            self.train_ids_.append(fold_train_ids)
-            self.oos_ids_.append(fold_oos_ids)
-            self.oos_index_.append(oos_idx)
-
-            self.id_to_fold_.update(dict.fromkeys(id_keys(fold_oos_ids), fold))
-
-            # OOS predictions for metrics (use same format model was trained on)
-            oos_y = y_arr[oos_idx]
-            preds = model.predict(X_oos)
-
-            prob_preds = None
-            if is_clf and hasattr(model, "predict_proba"):
-                prob_preds = model.predict_proba(X_oos)
-                # Fold models trained on splits missing a rare class output
-                # fewer columns — align to the full class set
-                prob_preds = align_output(prob_preds, "predict_proba", model, self.classes_)
-
-            per_fold_metrics.append(
-                compute_fold_metrics(
-                    oos_y, preds, prob_preds, is_clf, resolved_scoring, classes=metric_classes
-                )
-            )
-            all_true.append(oos_y)
-            all_pred.append(preds)
-            if prob_preds is not None:
-                all_prob.append(prob_preds)
-
+        splits = self._record_splits(
+            list_splits(splitter, X_features, y_arr, split_groups), id_array
+        )
+        train_indices = [train for train, _oos in splits]
         oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
             self,
@@ -388,9 +316,45 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
                 stacklevel=2,
             )
 
-        # Train general model on all data
-        self.general_model_ = clone(self.estimator)
-        self.general_model_.fit(X_features, y_arr, **fit_params)
+        def fit_model(rows: np.ndarray | None) -> Any:
+            """Fit on some rows, or on all of them (general model)."""
+            model = clone(self.estimator)
+            if rows is None:
+                model.fit(X_features, y_arr, **fit_params)
+            else:
+                # Per-sample fit params (e.g. sample_weight) are sliced to the fold
+                params = slice_fit_params(fit_params, n_samples, rows)
+                model.fit(X_features.iloc[rows], y_arr[rows], **params)
+            return model
+
+        def fit_fold(train_idx: np.ndarray, oos_idx: np.ndarray) -> tuple[Any, Any, Any]:
+            """Fit one fold model and score the rows it did not see."""
+            model = fit_model(train_idx)
+            X_oos = X_features.iloc[oos_idx]
+            probs = None
+            if is_clf and hasattr(model, "predict_proba"):
+                probs = align_output(
+                    model.predict_proba(X_oos), "predict_proba", model, self.classes_
+                )
+            return model, model.predict(X_oos), probs
+
+        # The general model takes longest, so it goes first
+        general, *folds = run_tasks(
+            [partial(fit_model, None), *(partial(fit_fold, *split) for split in splits)],
+            self.n_jobs,
+            progress="Training models" if self.verbose >= 1 else None,
+        )
+        self.general_model_ = general
+        self.models_ = [model for model, _preds, _probs in folds]
+        all_true = [y_arr[oos_idx] for _train, oos_idx in splits]
+        all_pred = [preds for _model, preds, _probs in folds]
+        all_prob = [probs for _model, _preds, probs in folds if probs is not None]
+        per_fold_metrics = [
+            compute_fold_metrics(
+                oos_y, preds, probs, is_clf, resolved_scoring, classes=metric_classes
+            )
+            for oos_y, (_model, preds, probs) in zip(all_true, folds, strict=True)
+        ]
 
         # Compute overall metrics
         overall_metrics: dict[str, float] = {}
@@ -412,6 +376,18 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         self._oos_raw_probs_ = all_prob if all_prob else None
 
         return self
+
+    def _record_splits(
+        self, splits: list[tuple[np.ndarray, np.ndarray]], id_array: np.ndarray
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Store which IDs every fold trains on and holds out."""
+        self.id_to_fold_ = {}
+        self.oos_index_ = [oos_idx for _train, oos_idx in splits]
+        self.oos_ids_ = [id_array[oos_idx] for _train, oos_idx in splits]
+        self.train_ids_ = [id_array[train_idx] for train_idx, _oos in splits]
+        for fold, oos_ids in enumerate(self.oos_ids_):
+            self.id_to_fold_.update(dict.fromkeys(id_keys(oos_ids), fold))
+        return splits
 
     def _check_oos_integrity(
         self,
@@ -736,6 +712,9 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         classification when ``cv`` is an integer.
     verbose : int, default=0
         Verbosity level. 0 = silent, 1 = progress bar (requires tqdm).
+    n_jobs : int or None, default=None
+        Number of models fitted at the same time, in threads (-1: all cores).
+        None fits them one after the other.
     scoring : str, list, dict, or None, default=None
         Metrics to compute on OOS folds: a metric name, a list of names, or
         a dict mapping display names to names or to metric functions
@@ -880,6 +859,9 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         Ignored for regressors; accepted for API consistency.
     verbose : int, default=0
         Verbosity level. 0 = silent, 1 = progress bar (requires tqdm).
+    n_jobs : int or None, default=None
+        Number of models fitted at the same time, in threads (-1: all cores).
+        None fits them one after the other.
     scoring : str, list, dict, or None, default=None
         Metrics to compute on OOS folds. ``None`` uses defaults.
     group_col : str or None, default=None

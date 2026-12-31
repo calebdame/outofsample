@@ -20,7 +20,7 @@ from ._estimators import OOSRegressor, _OOSBase
 from ._intervals import cross_conformal_quantiles
 from ._rows import fit_rows
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
-from ._splits import _FixedSplitter
+from ._splits import _FixedSplitter, list_splits
 from ._validation import reset_fitted_state, validate_target
 
 
@@ -107,6 +107,8 @@ class OOSConformalQuantileRegressor(
         cv: Number of folds or a scikit-learn CV splitter.
         random_state: Seed for fold splitting.
         verbose: Verbosity level.
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other.
         scoring: Metrics computed on the OOS folds of the quantile models.
         alpha: Miscoverage rate. Default 0.1 gives 90% intervals; the
             quantile models target ``alpha/2`` and ``1 - alpha/2``.
@@ -171,6 +173,7 @@ class OOSConformalQuantileRegressor(
         symmetric: bool = True,
         group_col: str | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the CQR wrapper. See the class docstring for arguments."""
         self.estimator = estimator
@@ -186,6 +189,7 @@ class OOSConformalQuantileRegressor(
         self.symmetric = symmetric
         self.group_col = group_col
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def _wrapped_estimators(self) -> list[Any]:
         return [self.estimator, self.lower_estimator, self.upper_estimator]
@@ -281,12 +285,10 @@ class OOSConformalQuantileRegressor(
             random_state=self.random_state,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         splitter, split_groups = temp._get_splitter(X_features, y_arr, id_array, groups)
-        if split_groups is not None:
-            splits = list(splitter.split(X_features, y_arr, groups=split_groups))
-        else:
-            splits = list(splitter.split(X_features, y_arr))
+        splits = list_splits(splitter, X_features, y_arr, split_groups)
         fixed_cv = _FixedSplitter(splits)
 
         common: dict[str, Any] = {
@@ -297,6 +299,7 @@ class OOSConformalQuantileRegressor(
             "scoring": self.scoring,
             "group_col": self.group_col,
             "strict": self.strict,
+            "n_jobs": self.n_jobs,
         }
         self.lower_regressor_ = OOSRegressor(estimator=lower_est, **common)
         self.lower_regressor_.fit(X, y_arr, ids=ids, **fit_params)

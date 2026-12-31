@@ -7,6 +7,7 @@ that didn't see it during fit.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -16,11 +17,12 @@ from sklearn.base import MetaEstimatorMixin, TransformerMixin, clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import _OOSBase
+from ._parallel import run_tasks
 from ._prediction import assemble
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
-from ._routing import id_keys
 from ._rows import fit_rows
 from ._sklearn import merge_sample_weight
+from ._splits import list_splits
 from ._validation import (
     reset_fitted_state,
     slice_fit_params,
@@ -98,6 +100,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         verbose: int = 0,
         group_col: str | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the OOS transformer wrapper.
 
@@ -107,6 +110,8 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             cv: Number of folds or an sklearn CV splitter instance.
             random_state: Seed for the internal fold splitter.
             verbose: 0 = silent, 1 = progress bar (requires tqdm).
+            n_jobs: Number of folds fitted at the same time, in threads (-1: all
+                cores). None fits them one after the other.
             group_col: Column name for group-aware fold splitting.
             strict: If True (default), conditions that would silently produce
                 in-sample predictions or drop requested metrics raise a
@@ -126,6 +131,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             scoring=None,
             group_col=group_col,
             strict=strict,
+            n_jobs=n_jobs,
         )
 
     def fit(
@@ -175,52 +181,10 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         # slicing it directly preserves feature names and avoids a full copy
         n_samples = len(X_features)
 
-        # Prepare iteration
-        if split_groups is not None:
-            iterator = splitter.split(X_features, y_arr, groups=split_groups)
-        else:
-            iterator = splitter.split(X_features, y_arr)
-
-        if self.verbose >= 1:
-            try:
-                from tqdm import tqdm
-
-                total = splitter.get_n_splits(X_features, y_arr)
-                iterator = tqdm(iterator, total=total, desc="Training folds")
-            except ImportError:
-                pass
-
-        # Train fold transformers
-        self.models_ = []
-        self.id_to_fold_ = {}
-        self.oos_ids_ = []
-        self.oos_index_ = []
-        self.train_ids_ = []
-
-        parts: list[tuple[np.ndarray, np.ndarray]] = []
-        train_indices: list[np.ndarray] = []
-
-        for fold, (train_idx, oos_idx) in enumerate(iterator):
-            train_indices.append(np.asarray(train_idx))
-            model = clone(self.estimator)
-            X_train = X_features.iloc[train_idx]
-            X_oos = X_features.iloc[oos_idx]
-            # Per-sample fit params (e.g. sample_weight) are sliced to the fold
-            fold_fit_params = slice_fit_params(fit_params, n_samples, train_idx)
-            if y is not None:
-                model.fit(X_train, y_arr[train_idx], **fold_fit_params)
-            else:
-                model.fit(X_train, **fold_fit_params)
-            self.models_.append(model)
-
-            fold_oos_ids = id_array[oos_idx]
-            self.train_ids_.append(id_array[train_idx])
-            self.oos_ids_.append(fold_oos_ids)
-            self.oos_index_.append(oos_idx)
-            self.id_to_fold_.update(dict.fromkeys(id_keys(fold_oos_ids), fold))
-
-            parts.append((oos_idx, _dense_2d(model.transform(X_oos))))
-
+        splits = self._record_splits(
+            list_splits(splitter, X_features, y_arr, split_groups), id_array
+        )
+        train_indices = [train for train, _oos in splits]
         oos_complete = self._check_oos_integrity(n_samples, groups, train_indices)
         record_refresh_state(
             self,
@@ -233,14 +197,36 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             oos_complete,
         )
 
-        # Train general transformer on all data
-        self.general_model_ = clone(self.estimator)
-        if y is not None:
-            self.general_model_.fit(X_features, y_arr, **fit_params)
-        else:
-            self.general_model_.fit(X_features, **fit_params)
+        def fit_model(rows: np.ndarray | None) -> Any:
+            """Fit on some rows, or on all of them (general transformer)."""
+            X_train, target, params = X_features, y_arr, fit_params
+            if rows is not None:
+                X_train, target = X_features.iloc[rows], y_arr[rows]
+                # Per-sample fit params (e.g. sample_weight) are sliced to the fold
+                params = slice_fit_params(fit_params, n_samples, rows)
+            model = clone(self.estimator)
+            if y is None:
+                model.fit(X_train, **params)
+            else:
+                model.fit(X_train, target, **params)
+            return model
 
-        self._oos_transforms_ = _in_row_order(n_samples, parts)
+        def fit_fold(train_idx: np.ndarray, oos_idx: np.ndarray) -> tuple[Any, np.ndarray]:
+            """Fit one fold transformer and transform the rows it did not see."""
+            model = fit_model(train_idx)
+            return model, _dense_2d(model.transform(X_features.iloc[oos_idx]))
+
+        general, *folds = run_tasks(
+            [partial(fit_model, None), *(partial(fit_fold, *split) for split in splits)],
+            self.n_jobs,
+            progress="Training models" if self.verbose >= 1 else None,
+        )
+        self.general_model_ = general
+        self.models_ = [model for model, _out in folds]
+        outputs = [out for _model, out in folds]
+        self._oos_transforms_ = _in_row_order(
+            n_samples, list(zip(self.oos_index_, outputs, strict=True))
+        )
 
         # Empty cv_results_ for compatibility
         self.cv_results_ = {"overall": {}, "folds": []}
