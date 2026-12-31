@@ -483,6 +483,28 @@ classifier_two_sample_test(X_train, X_score, model=model, random_state=0)
 
 Nothing is stored on the model; pass the reference data explicitly.
 
+## Suspicious Rows
+
+`suspicious_rows` ranks rows by how strongly their label disagrees with the model that never saw them: likely label errors in classification, outlying targets in regression. It takes any fitted wrapper and uses out-of-sample predictions only. A model that trained on a row has learnt its label, so in-sample scores find nothing.
+
+```python
+from outofsample import OOSClassifier, suspicious_rows
+
+model = OOSClassifier(RandomForestClassifier(), id_col="id", cv=5).fit(X, y)
+table = suspicious_rows(model, X, y)     # one line per row, most suspicious first
+table[table["flagged"]]                  # likely label errors
+```
+
+| Column | Meaning |
+|---|---|
+| `id`, `given_label` | The row and its label (or target value) in `y` |
+| `suggested_label` | Classification: the class the model is confident about. Regression: the out-of-sample prediction |
+| `score` | Larger is more suspicious. Classification: one minus the out-of-sample probability of the given label. Regression: absolute out-of-sample residual divided by the local difficulty (`scale=False`: the plain residual) |
+| `p_value` | Share of rows (classification: with the same given label) that are at least as suspicious |
+| `flagged` | Classification only: likely label error by confident learning (Northcutt et al., 2021) |
+
+Read the table as a list of rows to check, not as a list of errors. A row is suspicious when the label is wrong, and also when the model cannot predict the row. On six public datasets with 5% of the labels replaced at random, the flags held 77% of the replaced labels, and 45% of the flagged rows were replaced labels (16% to 78%, depending on the dataset). Errors that follow the features (two classes confused on the same kind of row) are mostly missed. [docs/suspicious-rows.md](docs/suspicious-rows.md) has the method, the measurements behind the defaults and the cases where it does not work.
+
 ## API Reference
 
 ### Classes
@@ -514,6 +536,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `routing_report(model, X)` | Share of rows routed to fold models vs the general model |
 | `drift_report(X_ref, X_cur)` | Per-feature PSI, KS/chi-square, missing-share shift |
 | `classifier_two_sample_test(X_ref, X_cur)` | Domain-classifier AUC test for multivariate shift |
+| `suspicious_rows(model, X, y)` | Rows ranked by disagreement between label and out-of-sample prediction |
 
 ### Common Parameters
 
