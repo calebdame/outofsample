@@ -88,6 +88,23 @@ def _pu_metric(
     return recall**2 / pos_rate, recall
 
 
+def _sorted_nan_quantile(a: np.ndarray, q: float) -> np.ndarray:
+    """Quantile of every row of an array whose rows are sorted, NaNs last.
+
+    Same values as ``np.nanquantile(a, q, axis=1)`` (linear interpolation),
+    without its per-row Python loop. Every row needs one number at least.
+    """
+    count = a.shape[1] - np.isnan(a).sum(axis=1)
+    pos = q * (count - 1)
+    low = np.floor(pos).astype(np.intp)
+    high = np.minimum(low + 1, count - 1)
+    rows = np.arange(len(a))
+    x, y, t = a[rows, low], a[rows, high], pos - low
+    diff = y - x
+    # The two branches are the ones numpy uses, so the results are identical
+    return np.where(t >= 0.5, y - diff * (1 - t), x + diff * t)
+
+
 class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     """Positive-unlabeled classifier built on out-of-sample scores.
 
@@ -1057,8 +1074,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
         masked = np.where(use, all_scores, np.nan)
         scores = np.nanmean(masked, axis=1)
-        lo = np.nanpercentile(masked, 100 * self.ci_alpha / 2, axis=1)
-        hi = np.nanpercentile(masked, 100 * (1 - self.ci_alpha / 2), axis=1)
+        masked.sort(axis=1)  # NaN last
+        lo = _sorted_nan_quantile(masked, self.ci_alpha / 2)
+        hi = _sorted_nan_quantile(masked, 1 - self.ci_alpha / 2)
         return {"scores": scores, "ci": (lo, hi)}
 
     def _score(self, X: Any, ids: Any | None) -> dict[str, Any]:

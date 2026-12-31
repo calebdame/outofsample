@@ -196,6 +196,21 @@ class TestBaggingPU:
         assert probs.shape == (len(X), 2)
 
 
+class TestBagScoreQuantiles:
+    @pytest.mark.parametrize("q", [0.05, 0.5, 0.95, 0.975, 0.0, 1.0])
+    def test_matches_nanquantile(self, q):
+        from outofsample._pu import _sorted_nan_quantile
+
+        rng = np.random.RandomState(0)
+        a = rng.uniform(size=(500, 30))
+        a[rng.uniform(size=a.shape) < 0.6] = np.nan
+        a[:, 0] = rng.uniform(size=500)  # one number per row at least
+        a[:5, 1:] = np.nan
+        a[5:10] = np.round(a[5:10], 1)  # ties
+        expected = np.nanquantile(a, q, axis=1)
+        np.testing.assert_array_equal(_sorted_nan_quantile(np.sort(a, axis=1), q), expected)
+
+
 class TestMaskingValidation:
     def test_validation_metrics_populated(self, pu_data):
         X, s, _y = pu_data
