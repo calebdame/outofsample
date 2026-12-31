@@ -394,8 +394,13 @@ def _refresh(
     est.id_to_fold_.update(zip(id_list, row_fold.tolist(), strict=True))
     if group_list is not None:
         est.group_to_fold_.update(zip(group_list, row_fold.tolist(), strict=True))
-    if supervised and hasattr(est, "classes_") and y_arr is not None and y_arr.ndim == 1:
-        est.classes_ = np.union1d(est.classes_, np.unique(y_arr))
+    if supervised and hasattr(est, "classes_") and y_arr is not None:
+        if y_arr.ndim == 1:
+            est.classes_ = np.union1d(est.classes_, y_arr)
+        else:
+            est.classes_ = [
+                np.union1d(old, new) for old, new in zip(est.classes_, y_arr.T, strict=True)
+            ]
 
     # Fold bookkeeping now describes the refresh data
     fold_rows = [np.flatnonzero(row_fold == k) for k in range(n_total)]

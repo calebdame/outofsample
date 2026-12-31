@@ -249,6 +249,10 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         # Recover true labels in fold order
         all_oos_indices = np.concatenate(self.oos_classifier_.oos_index_)
         oos_y = y_arr[all_oos_indices]
+        # Weighted rows count the same way in the calibrators as in the model;
+        # unweighted calibration would undo the shift the weights ask for
+        weight = fit_params.get("sample_weight")
+        oos_w = None if weight is None else np.asarray(weight, dtype=float)[all_oos_indices]
 
         n_folds = len(self.oos_classifier_.models_)
         is_binary = len(self.classes_) == 2
@@ -260,15 +264,16 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         # 3. Dispatch to calibration strategy
         if isinstance(self.calibration_cv, int):
             self._fit_cv_calibrate(
-                oos_probs, oos_y, oos_fold_indices, n_folds, is_binary, oos_ids, oos_groups
+                oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary, oos_ids, oos_groups
             )
         elif self.calibration_cv == "cross":
-            self._fit_cross_calibrate(oos_probs, oos_y, oos_fold_indices, n_folds, is_binary)
+            self._fit_cross_calibrate(oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary)
         elif self.calibration_cv == "hybrid":
-            self._fit_cross_calibrate(oos_probs, oos_y, oos_fold_indices, n_folds, is_binary)
+            self._fit_cross_calibrate(oos_probs, oos_y, oos_w, oos_fold_indices, n_folds, is_binary)
             self._fit_cv_calibrate(
                 oos_probs,
                 oos_y,
+                oos_w,
                 oos_fold_indices,
                 n_folds,
                 is_binary,
@@ -285,7 +290,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
 
         # 4. General model calibrator — trained on raw OOS probs
         # (not fold-calibrated probs, to avoid indirect leakage through fold calibrators)
-        self.general_calibrator_ = self._fit_calibrator(oos_probs, oos_y, is_binary)
+        self.general_calibrator_ = self._fit_calibrator(oos_probs, oos_y, oos_w, is_binary)
 
         return self
 
@@ -311,6 +316,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         self,
         oos_probs: np.ndarray,
         oos_y: np.ndarray,
+        oos_w: np.ndarray | None,
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
@@ -320,6 +326,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         Args:
             oos_probs: OOS probability predictions in fold order.
             oos_y: True labels in fold order.
+            oos_w: Sample weights in fold order, or None.
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
@@ -327,7 +334,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         self.calibrators_ = []
         for fold_i in range(n_folds):
             mask = oos_fold_indices != fold_i
-            calibrator = self._fit_calibrator(oos_probs[mask], oos_y[mask], is_binary)
+            calibrator = self._fit_calibrator(
+                oos_probs[mask], oos_y[mask], _take(oos_w, mask), is_binary
+            )
             self.calibrators_.append(calibrator)
         self._calibration_mode_ = "cross"
 
@@ -335,6 +344,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         self,
         oos_probs: np.ndarray,
         oos_y: np.ndarray,
+        oos_w: np.ndarray | None,
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
@@ -352,6 +362,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         Args:
             oos_probs: OOS probability predictions in fold order.
             oos_y: True labels in fold order.
+            oos_w: Sample weights in fold order, or None.
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
@@ -384,7 +395,9 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 # (other folds' OOS data) so the calibrator never sees the rows
                 # it is applied to
                 other = oos_fold_indices != fold_i
-                cal = self._fit_calibrator(oos_probs[other], oos_y[other], is_binary)
+                cal = self._fit_calibrator(
+                    oos_probs[other], oos_y[other], _take(oos_w, other), is_binary
+                )
                 self._fold_cal_data_.append([(cal, fold_indices)])
                 self._oos_to_cal_[fold_indices] = 0
                 continue
@@ -397,7 +410,10 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 cal_test_pos = fold_indices[sub_test_idx]
 
                 calibrator = self._fit_calibrator(
-                    oos_probs[cal_train_pos], oos_y[cal_train_pos], is_binary
+                    oos_probs[cal_train_pos],
+                    oos_y[cal_train_pos],
+                    _take(oos_w, cal_train_pos),
+                    is_binary,
                 )
                 sub_fold_cals.append((calibrator, cal_test_pos))
                 self._oos_to_cal_[cal_test_pos] = sub_j
@@ -595,12 +611,15 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
     # Calibrator fitting and application
     # ------------------------------------------------------------------
 
-    def _fit_calibrator(self, probs: np.ndarray, y: np.ndarray, is_binary: bool) -> Any:
+    def _fit_calibrator(
+        self, probs: np.ndarray, y: np.ndarray, w: np.ndarray | None, is_binary: bool
+    ) -> Any:
         """Fit a calibrator on probability estimates.
 
         Args:
             probs: Raw probability estimates of shape ``(n, n_classes)``.
             y: True labels.
+            w: Sample weights, or None.
             is_binary: Whether this is binary classification.
 
         Returns:
@@ -612,7 +631,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             p = probs[:, 1] if probs.ndim == 2 else probs
             # Calibrators regress on 0/1; column 1 is the probability of classes_[1]
             y_binary = (y == self.classes_[1]).astype(int)
-            return self._fit_single_calibrator(p, y_binary, method)
+            return self._fit_single_calibrator(p, y_binary, method, w)
         else:
             if method == "venn-abers":
                 raise ValueError(
@@ -622,25 +641,30 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             for cls_idx in range(probs.shape[1]):
                 p = probs[:, cls_idx]
                 y_binary = (y == self.classes_[cls_idx]).astype(int)
-                calibrators.append(self._fit_single_calibrator(p, y_binary, method))
+                calibrators.append(self._fit_single_calibrator(p, y_binary, method, w))
             return calibrators
 
-    def _fit_single_calibrator(self, p: np.ndarray, y: np.ndarray, method: str) -> tuple[str, Any]:
+    def _fit_single_calibrator(
+        self, p: np.ndarray, y: np.ndarray, method: str, w: np.ndarray | None = None
+    ) -> tuple[str, Any]:
         """Fit a single calibrator on 1D probabilities vs binary labels.
 
         Args:
             p: 1D array of predicted probabilities.
             y: 1D array of binary labels.
             method: Calibration method name.
+            w: Sample weights, or None.
 
         Returns:
             Tuple of ``(method_name, fitted_model)``.
         """
         if method == "auto":
-            return self._fit_auto_calibrator(p, y)
-        return fit_single_calibrator(p, y, method)
+            return self._fit_auto_calibrator(p, y, w)
+        return fit_single_calibrator(p, y, method, w)
 
-    def _fit_auto_calibrator(self, p: np.ndarray, y: np.ndarray) -> tuple[str, Any]:
+    def _fit_auto_calibrator(
+        self, p: np.ndarray, y: np.ndarray, w: np.ndarray | None = None
+    ) -> tuple[str, Any]:
         """Pick the calibration method with the best cross-validated Brier score.
 
         Selection uses a small stratified K-fold CV over the calibration data.
@@ -656,7 +680,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         Returns:
             Tuple of ``(method_name, fitted_model)`` for the best method.
         """
-        from sklearn.metrics import brier_score_loss
         from sklearn.model_selection import StratifiedKFold
 
         candidates = ["platt", "beta", "isotonic", "temperature"]
@@ -677,9 +700,11 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                 try:
                     briers = []
                     for train_idx, test_idx in splits:
-                        cal = self._fit_single_calibrator(p[train_idx], y[train_idx], candidate)
+                        cal = self._fit_single_calibrator(
+                            p[train_idx], y[train_idx], candidate, _take(w, train_idx)
+                        )
                         cal_probs = self._apply_single_calibrator(cal, p[test_idx])
-                        briers.append(brier_score_loss(y[test_idx], cal_probs))
+                        briers.append(_brier(y[test_idx], cal_probs, _take(w, test_idx)))
                     brier = float(np.mean(briers))
                 except Exception:
                     continue
@@ -690,8 +715,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             # Too few samples per class to cross-validate — in-sample fallback
             for candidate in candidates:
                 try:
-                    cal = self._fit_single_calibrator(p, y, candidate)
-                    brier = brier_score_loss(y, self._apply_single_calibrator(cal, p))
+                    cal = self._fit_single_calibrator(p, y, candidate, w)
+                    brier = _brier(y, self._apply_single_calibrator(cal, p), w)
                 except Exception:
                     continue
                 if brier < best_brier:
@@ -705,7 +730,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             self.best_calibration_method_ = best_method
 
         # Refit the winning method on all calibration data
-        return self._fit_single_calibrator(p, y, best_method)
+        return self._fit_single_calibrator(p, y, best_method, w)
 
     def _apply_calibrator(self, calibrator: Any, probs: np.ndarray, is_binary: bool) -> np.ndarray:
         """Apply a fitted calibrator to raw probabilities.
@@ -759,7 +784,9 @@ def _calibration_features(method: str, p: np.ndarray, eps: float) -> np.ndarray:
     return features if method == "beta" else features.sum(axis=1, keepdims=True)
 
 
-def _fit_logistic(features: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
+def _fit_logistic(
+    features: np.ndarray, y: np.ndarray, weight: np.ndarray | None = None
+) -> tuple[np.ndarray, float]:
     """Logistic regression without a penalty, fitted by Newton's method.
 
     A penalty would pull the calibrated probabilities towards the base rate,
@@ -770,12 +797,15 @@ def _fit_logistic(features: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, floa
     Args:
         features: Matrix of shape ``(n, k)``.
         y: Binary labels.
+        weight: Sample weights with mean 1, or None.
 
     Returns:
         ``(coef, intercept)``.
     """
-    n_pos = float(np.sum(y))
-    n_neg = len(y) - n_pos
+    if weight is None:
+        weight = np.ones(len(y))
+    n_pos = float(weight @ y)
+    n_neg = float(weight.sum()) - n_pos
     target = np.where(y == 1, (n_pos + 1) / (n_pos + 2), 1 / (n_neg + 2))
     centre, scale = features.mean(axis=0), features.std(axis=0)
     varies = scale > 1e-12 * (1 + np.abs(centre))
@@ -785,29 +815,39 @@ def _fit_logistic(features: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, floa
 
     def loss(w: np.ndarray) -> float:
         z = Z @ w
-        return float(np.mean(np.logaddexp(0, z) - target * z))
+        return float(np.mean(weight * (np.logaddexp(0, z) - target * z)))
 
-    weights = np.zeros(Z.shape[1])
-    weights[-1] = logit(target.mean())
-    current = loss(weights)
+    w = np.zeros(Z.shape[1])
+    w[-1] = logit(np.average(target, weights=weight))
+    current = loss(w)
     for _ in range(100):
-        prob = expit(Z @ weights)
-        gradient = Z.T @ (prob - target) / len(Z)
+        prob = expit(Z @ w)
+        gradient = Z.T @ (weight * (prob - target)) / len(Z)
         if np.max(np.abs(gradient)) < 1e-10:
             break
-        hessian = (Z * (prob * (1 - prob))[:, None]).T @ Z / len(Z)
+        hessian = (Z * (weight * prob * (1 - prob))[:, None]).T @ Z / len(Z)
         step = np.linalg.lstsq(hessian, gradient, rcond=None)[0]
         size = 1.0
-        while (new := loss(weights - size * step)) > current and size > 1e-8:
+        while (new := loss(w - size * step)) > current and size > 1e-8:
             size /= 2
         if new >= current:
             break
-        weights, current = weights - size * step, new
-    coef = weights[:-1] / scale
-    return coef, float(weights[-1] - coef @ centre)
+        w, current = w - size * step, new
+    coef = w[:-1] / scale
+    return coef, float(w[-1] - coef @ centre)
 
 
-def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[str, Any]:
+def _take(weight: np.ndarray | None, rows: np.ndarray) -> np.ndarray | None:
+    return None if weight is None else weight[rows]
+
+
+def _brier(y: np.ndarray, prob: np.ndarray, weight: np.ndarray | None) -> float:
+    return float(np.average((prob - y) ** 2, weights=weight))
+
+
+def fit_single_calibrator(
+    p: np.ndarray, y: np.ndarray, method: str, sample_weight: np.ndarray | None = None
+) -> tuple[str, Any]:
     """Fit a single calibrator on 1D probabilities vs binary labels.
 
     Args:
@@ -815,28 +855,35 @@ def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[st
         y: 1D array of binary labels.
         method: One of ``"beta"``, ``"sigmoid"``/``"platt"``, ``"isotonic"``,
             or ``"temperature"`` (``"auto"`` is handled at the estimator level).
+        sample_weight: Sample weights, or None. Rows with weight 0 are ignored.
 
     Returns:
         Tuple of ``(method_name, fitted_model)``.
     """
+    weight = None
+    if sample_weight is not None:
+        used = sample_weight > 0
+        p, y, weight = p[used], y[used], sample_weight[used]
+        weight = weight / weight.mean()
+
     if method == "beta" or method in _PLATT_ALIASES:
         # n rows say nothing about probabilities beyond about 1/n, and the
         # logit of an exact 0 or 1 (common for forests) is infinite
         eps = 1 / (len(p) + 2)
         kind = "beta" if method == "beta" else "platt"
         features = _calibration_features(kind, p, eps)
-        coef, intercept = _fit_logistic(features, y)
+        coef, intercept = _fit_logistic(features, y, weight)
         if kind == "beta" and np.any(coef < 0):
             # Beta calibration needs both coefficients >= 0 to be monotonic
             keep = int(np.argmax(coef))
-            kept, intercept = _fit_logistic(features[:, [keep]], y)
+            kept, intercept = _fit_logistic(features[:, [keep]], y, weight)
             coef = np.zeros(2)
             coef[keep] = max(kept[0], 0.0)
         return (kind, (coef, intercept, eps))
 
     if method == "isotonic":
         cal = IsotonicRegression(out_of_bounds="clip", y_min=0, y_max=1)
-        cal.fit(p, y)
+        cal.fit(p, y, sample_weight=weight)
         return ("isotonic", cal)
 
     if method == "temperature":
@@ -847,7 +894,7 @@ def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[st
             scaled = logits / T
             probs = 1 / (1 + np.exp(-scaled))
             probs = np.clip(probs, 1e-10, 1 - 1e-10)
-            return -np.mean(y * np.log(probs) + (1 - y) * np.log(1 - probs))
+            return -np.average(y * np.log(probs) + (1 - y) * np.log(1 - probs), weights=weight)
 
         result = minimize_scalar(neg_log_likelihood, bounds=(0.01, 10.0), method="bounded")
         return ("temperature", result.x)
@@ -856,10 +903,8 @@ def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[st
         # The calibrator is the calibration data itself, sorted by score;
         # prediction refits isotonic with the test point forced to 0 and 1
         order = np.argsort(p, kind="stable")
-        return (
-            "venn-abers",
-            (np.asarray(p, dtype=float)[order], np.asarray(y, dtype=float)[order]),
-        )
+        data = (np.asarray(p, dtype=float)[order], np.asarray(y, dtype=float)[order])
+        return ("venn-abers", data if weight is None else (*data, weight[order]))
 
     raise ValueError(
         f"Unknown calibration_method '{method}'. "
@@ -930,13 +975,14 @@ def venn_abers_interval(
     up to floating-point rounding.
 
     Args:
-        calibrator: ``("venn-abers", (sorted_scores, sorted_labels))``.
+        calibrator: ``("venn-abers", (sorted_scores, sorted_labels))``, with
+            the sample weights as third array if there were any.
         p: 1D array of raw probabilities to calibrate.
 
     Returns:
         Tuple ``(p0, p1)`` of arrays aligned with ``p``.
     """
-    _method, (cal_scores, cal_labels) = calibrator
+    _method, (cal_scores, cal_labels, *cal_weights) = calibrator
     cal_scores = np.asarray(cal_scores, dtype=float)
     cal_labels = np.asarray(cal_labels, dtype=float)
     p = np.asarray(p, dtype=float)
@@ -944,7 +990,7 @@ def venn_abers_interval(
     # Pool calibration ties into blocks exactly like IsotonicRegression's
     # _make_unique: a new block starts once a score is >= eps above the
     # current block's first score
-    xs, weights, sums = _pool_ties(cal_scores, cal_labels)
+    xs, weights, sums = _pool_ties(cal_scores, cal_labels, *cal_weights)
     # Cumulative sum diagram C_0..C_m: (cumulative weight, cumulative label sum)
     cum_w = np.concatenate([[0.0], np.cumsum(weights)])
     cum_y = np.concatenate([[0.0], np.cumsum(sums)])
@@ -973,7 +1019,9 @@ def venn_abers_interval(
 _VA_TIE_EPS = float(np.finfo(np.float64).resolution)
 
 
-def _pool_ties(scores: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _pool_ties(
+    scores: np.ndarray, labels: np.ndarray, sample_weight: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pool sorted scores into tie blocks: (block score, weight, label sum)."""
     n = len(scores)
     if n == 0:
@@ -987,6 +1035,9 @@ def _pool_ties(scores: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, np.n
             starts.append(j)
             current = x
     start_idx = np.asarray(starts, dtype=np.intp)
+    if sample_weight is not None:
+        weights = np.add.reduceat(sample_weight, start_idx)
+        return scores[start_idx], weights, np.add.reduceat(labels * sample_weight, start_idx)
     weights = np.diff(np.append(start_idx, n)).astype(float)
     return scores[start_idx], weights, np.add.reduceat(labels, start_idx)
 

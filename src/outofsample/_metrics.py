@@ -55,7 +55,7 @@ def _roc_auc(yt: np.ndarray, yprob: np.ndarray, classes: Any, multi_class: str) 
 
 
 _PROB_METRICS: dict[str, Any] = {
-    "log_loss": lambda yt, yprob, c, _a: -log_loss(yt, yprob, labels=c),
+    "log_loss": lambda yt, yprob, c, _a: log_loss(yt, yprob, labels=c),
     "neg_log_loss": lambda yt, yprob, c, _a: -log_loss(yt, yprob, labels=c),
     "roc_auc": lambda yt, yprob, c, _a: _roc_auc(yt, yprob, c, "ovr"),
     "roc_auc_ovr": lambda yt, yprob, c, _a: _roc_auc(yt, yprob, c, "ovr"),
@@ -149,10 +149,10 @@ def _default_metrics(is_classifier: bool) -> dict[str, str]:
 def compute_fold_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
-    y_prob: np.ndarray | None,
+    y_prob: Any,
     is_classifier: bool,
     scoring: str | list[str] | dict[str, Any] | None,
-    classes: np.ndarray | None = None,
+    classes: Any = None,
 ) -> dict[str, float]:
     """Compute metrics for a single fold.
 
@@ -168,7 +168,8 @@ def compute_fold_metrics(
             ``y_true`` can miss rare classes; without the full label set,
             binary-vs-multiclass handling, ``log_loss`` and ``roc_auc``
             would be decided from the fold alone. Falls back to the labels
-            in ``y_true`` when None.
+            in ``y_true`` when None. A list with one array per output for
+            multi-output targets.
 
     Returns:
         Dict of ``{display_name: metric_value}``.
@@ -177,30 +178,15 @@ def compute_fold_metrics(
 
     metric_map = scoring if isinstance(scoring, dict) else resolve_scoring(scoring, is_classifier)
 
-    # Multi-output: filter to only compatible metrics
     if is_multioutput:
-        _MULTIOUTPUT_SAFE = {
-            "accuracy",
-            "f1",
-            "f1_weighted",
-            "f1_macro",
-            "precision",
-            "precision_weighted",
-            "recall",
-            "recall_weighted",
-        }
-        metric_map = {k: v for k, v in metric_map.items() if k in _MULTIOUTPUT_SAFE}
-        if not metric_map:
-            metric_map = {"accuracy": "accuracy"}
-        label_set = None
-        avg_kw: dict[str, Any] = {"average": "weighted"}
+        return _multioutput_metrics(y_true, y_pred, y_prob, is_classifier, metric_map, classes)
+    label_set = np.asarray(classes) if classes is not None else np.unique(y_true)
+    avg_kw: dict[str, Any]
+    if len(label_set) > 2:
+        avg_kw = {"average": "weighted"}
     else:
-        label_set = np.asarray(classes) if classes is not None else np.unique(y_true)
-        if len(label_set) > 2:
-            avg_kw = {"average": "weighted"}
-        else:
-            # Positive class is the greater label, matching predict_proba[:, 1]
-            avg_kw = {"average": "binary", "pos_label": label_set[-1]}
+        # Positive class is the greater label, matching predict_proba[:, 1]
+        avg_kw = {"average": "binary", "pos_label": label_set[-1]}
     results: dict[str, float] = {}
 
     for display_name, metric_key in metric_map.items():
@@ -218,6 +204,36 @@ def compute_fold_metrics(
                 stacklevel=2,
             )
 
+    return results
+
+
+def _multioutput_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_prob: list[np.ndarray] | None,
+    is_classifier: bool,
+    metric_map: dict[str, Any],
+    classes: list[np.ndarray] | None,
+) -> dict[str, float]:
+    """Named metrics averaged over the outputs; metric functions get all outputs."""
+    names = {k: v for k, v in metric_map.items() if isinstance(v, str)}
+    per_output = [
+        compute_fold_metrics(
+            y_true[:, j],
+            np.asarray(y_pred)[:, j],
+            y_prob[j] if y_prob is not None else None,
+            is_classifier,
+            names,
+            classes=classes[j] if classes is not None else None,
+        )
+        for j in range(y_true.shape[1])
+    ]
+    results: dict[str, float] = {}
+    for name, metric in metric_map.items():
+        if not isinstance(metric, str):
+            results[name] = float(metric(y_true, y_pred))
+        elif all(name in output for output in per_output):
+            results[name] = float(np.mean([output[name] for output in per_output]))
     return results
 
 

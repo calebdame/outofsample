@@ -38,6 +38,17 @@ from ._validation import (
 _MIN_MONDRIAN_BIN = 30
 
 
+def conformal_ranks(n: int, alpha: float) -> tuple[int, int]:
+    """Ranks ``floor(alpha * (n + 1))`` and ``ceil((1 - alpha) * (n + 1))``.
+
+    Rounding errors such as ``10 * (1 - 0.7) = 3.0000000000000004`` must not
+    move a rank.
+    """
+    slack = 1e-12 * (n + 1)
+    lower = int(np.floor(alpha * (n + 1) + slack))
+    return lower, int(np.ceil((1 - alpha) * (n + 1) - slack))
+
+
 def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     """Conformal quantile of nonconformity scores with finite-sample correction.
 
@@ -60,7 +71,7 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     n = len(scores)
     if n == 0:
         return np.inf
-    k = int(np.ceil((n + 1) * (1 - alpha)))
+    _low, k = conformal_ranks(n, alpha)
     if k > n:
         # Capping at the largest score would silently break the
         # finite-sample coverage guarantee
@@ -1042,8 +1053,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         n = len(scores)
         # 1-based order statistics; out of range means too few residuals
         # for this alpha, and the guarantee requires an unbounded endpoint
-        lo_k = int(np.floor(alpha * (n + 1)))
-        hi_k = int(np.ceil((1 - alpha) * (n + 1)))
+        lo_k, hi_k = conformal_ranks(n, alpha)
         lo_idx = min(max(lo_k - 1, 0), n - 1)
         hi_idx = min(max(hi_k - 1, 0), n - 1)
 

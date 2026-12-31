@@ -96,7 +96,7 @@ calibrated_probs = model.predict_proba(X)
 | `"isotonic"` | Non-parametric, monotonic |
 | `"temperature"` | Single scaling parameter |
 
-Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended.
+Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended. `sample_weight` is used for the model and the calibrators.
 
 ## Conformal Prediction Intervals
 

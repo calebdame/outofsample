@@ -37,6 +37,44 @@ def align_proba(probs: np.ndarray, model_classes: np.ndarray, classes: np.ndarra
     return aligned
 
 
+def align_output(out: Any, method: str, model: Any, classes: Any) -> Any:
+    """Align class-wise model output to the full class set.
+
+    Args:
+        out: Output of ``predict_proba`` or ``decision_function``; a list
+            with one matrix per output for multi-output models.
+        method: The method that produced ``out``.
+        model: The model, whose ``classes_`` may miss rare classes.
+        classes: Full class labels, a list of arrays for multi-output models,
+            or None to return ``out`` as it is.
+
+    Returns:
+        ``out`` with one column per class. Missing classes have probability 0
+        and the lowest possible decision value.
+    """
+    known = getattr(model, "classes_", None)
+    if classes is None or known is None:
+        return out
+    if isinstance(out, list):
+        return [align_proba(o, k, c) for o, k, c in zip(out, known, classes, strict=True)]
+    if method == "predict_proba":
+        return align_proba(out, known, classes)
+    if method != "decision_function" or len(known) == len(classes):
+        return out
+    out = np.asarray(out, dtype=float)
+    if out.ndim == 1:  # two of several classes: positive for the second one
+        out = np.column_stack([-out, out])
+    if out.shape[1] != len(known):
+        raise ValueError(
+            f"A fold model has seen {len(known)} of {len(classes)} classes and its "
+            "decision_function has no column per class (decision_function_shape='ovo'?), "
+            "so it cannot be matched to the other folds. Use fewer folds or 'ovr'."
+        )
+    aligned = np.full((len(out), len(classes)), np.finfo(float).min)
+    aligned[:, np.searchsorted(classes, known)] = out
+    return aligned
+
+
 def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, Any]:
     """Summarize where a batch of rows is routed.
 
@@ -80,6 +118,14 @@ def assemble(n_samples: int, parts: list[tuple[np.ndarray, np.ndarray]]) -> np.n
         length when a model does not know the longest class.
     """
     first = parts[0][1]
+    shapes = {out.shape[1:] for _rows, out in parts}
+    if len(shapes) > 1:
+        raise ValueError(
+            "The fold models return different numbers of columns "
+            f"({sorted(shape[0] for shape in shapes if shape)}), for example because a "
+            "category is missing from a fold. Fix the columns (e.g. OneHotEncoder(categories="
+            "...)), or use OOSPipeline, which fits transformer and model together."
+        )
     result = np.empty((n_samples, *first.shape[1:]), np.result_type(*(o.dtype for _, o in parts)))
     for rows, out in parts:
         result[rows] = out
@@ -92,7 +138,7 @@ def dispatch_predict(
     X_features: pd.DataFrame | np.ndarray,
     fold_indices: np.ndarray,
     method: str = "predict",
-    classes: np.ndarray | None = None,
+    classes: Any = None,
 ) -> np.ndarray:
     """Route each row to its fold model and assemble predictions.
 
@@ -107,10 +153,7 @@ def dispatch_predict(
         fold_indices: Fold of every row, ``-1`` for the general model.
         method: Name of the model method to call. Typically ``"predict"``,
             ``"predict_proba"``, ``"decision_function"``, or ``"transform"``.
-        classes: Full sorted class labels. When given and ``method`` is
-            ``"predict_proba"``, each model's output columns are aligned to
-            this class set (fold models trained on splits missing a rare
-            class output fewer columns).
+        classes: Full class labels (see ``align_output``), or None.
 
     Returns:
         Predictions assembled in the original row order. Shape depends on
@@ -142,14 +185,9 @@ def dispatch_predict(
         if sparse.issparse(sub_result):
             sub_result = sub_result.toarray()
 
-        if (
-            classes is not None
-            and method == "predict_proba"
-            and not isinstance(sub_result, list)
-            and hasattr(model, "classes_")
-        ):
-            sub_result = align_proba(sub_result, model.classes_, classes)
-
+        sub_result = align_output(sub_result, method, model, classes)
+        if method == "transform":
+            sub_result = np.asarray(sub_result)  # set_output("pandas") gives frames
         parts.append((mask, sub_result))
 
     if not parts:
