@@ -366,7 +366,7 @@ def training_id_kind(ids: np.ndarray, *, strict: bool) -> str:
     return kind
 
 
-def check_id_kind(train_kind: str, ids: Any, *, strict: bool) -> None:
+def check_id_kind(train_kind: str, ids: Any, *, strict: bool, what: str = "ID") -> None:
     """Fail loudly when prediction IDs cannot match the training IDs.
 
     A type mismatch (e.g. string IDs at predict time for a model trained
@@ -379,6 +379,7 @@ def check_id_kind(train_kind: str, ids: Any, *, strict: bool) -> None:
         train_kind: ``id_kind`` of the training IDs.
         ids: Prediction IDs.
         strict: Raise ``ValueError`` if True, otherwise warn.
+        what: ``"ID"`` or ``"group"``, for the message.
     """
     arr = as_id_array(ids)
     issue = _id_value_issue(arr)
@@ -387,10 +388,11 @@ def check_id_kind(train_kind: str, ids: Any, *, strict: bool) -> None:
     pred_kind = id_kind(arr)
     if pred_kind == train_kind:
         return
+    rows = "rows" if what == "ID" else "groups"
     _report(
-        f"Prediction IDs are {pred_kind} but the model was trained with {train_kind} "
-        "IDs, so no prediction ID can match a training ID: every row would be scored "
-        "by the general model, which is in-sample for training rows. Convert the IDs "
-        "to the training type.",
+        f"Prediction {what}s are {pred_kind} but the model was trained with {train_kind} "
+        f"{what}s, so no prediction {what} can match a training {what}: every row would be "
+        f"scored by the general model, which is in-sample for training {rows}. Convert the "
+        f"{what}s to the training type.",
         strict=strict,
     )

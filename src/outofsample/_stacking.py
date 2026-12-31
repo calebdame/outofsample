@@ -34,6 +34,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._prediction import align_proba, routing_stats
+from ._refresh import group_fold_map
 from ._routing import id_keys, migrate_fitted_state, split_units
 from ._rows import fit_rows, predict_rows, route_rows
 from ._validation import (
@@ -202,6 +203,7 @@ class _OOSStackingBase(MetaEstimatorMixin, BaseEstimator):
 
         fold_rows = [np.flatnonzero(fold_of_row == k) for k in range(n_folds)]
         self.id_to_fold_ = dict(zip(id_keys(id_array), fold_of_row.tolist(), strict=True))
+        self.group_to_fold_ = None if groups is None else group_fold_map(groups, fold_rows)
         self.named_estimators_ = {}
         self.stack_methods_ = []
         self.base_models_ = []
@@ -522,6 +524,7 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
         meta_models_: Fold meta-models.
         final_estimator_: General meta-model (unseen IDs).
         id_to_fold_: Mapping from training ID to fold index.
+        group_to_fold_: Mapping from group to fold index (``group_col`` only).
         stack_methods_: Method used for each base estimator.
         cv_results_: Overall and per-fold metrics of the OOS stacked predictions.
 

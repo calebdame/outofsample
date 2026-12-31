@@ -715,7 +715,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         a dict mapping display names to names or to metric functions
         ``f(y_true, y_pred) -> float``. ``None`` uses defaults.
     group_col : str or None, default=None
-        Column for group-aware fold splitting.
+        Column for group-aware fold splitting. New rows of a known group are
+        scored by the fold model that held the group out.
     strict : bool, default=True
         Raise instead of warn when the out-of-sample guarantee would be
         silently broken (leaky or partial CV splitter, prediction IDs of a
@@ -735,8 +736,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
     cv_results_ : dict
         Overall and per-fold metrics.
     group_to_fold_ : dict or None
-        Mapping from group to fold index (``group_col`` only); used by
-        ``refresh``.
+        Mapping from group to fold index (``group_col`` only).
     refresh_info_ : dict
         Summary of the last ``refresh`` call (only after ``refresh``).
     n_features_in_ : int
@@ -746,7 +746,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
     last_routing_ : dict
         Routing statistics of the most recent ``predict`` /
         ``predict_proba`` / ``decision_function`` call: ``n_rows``,
-        ``n_seen``, ``n_general`` (rows with unseen IDs, scored by the
+        ``n_seen``, ``n_general`` (rows with an unseen ID and group, scored by the
         general model), ``share_general`` and per-fold ``fold_counts``.
         Set by prediction calls only; see also ``routing_report``.
     """
@@ -845,7 +845,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
     scoring : str, list, dict, or None, default=None
         Metrics to compute on OOS folds. ``None`` uses defaults.
     group_col : str or None, default=None
-        Column for group-aware fold splitting.
+        Column for group-aware fold splitting. New rows of a known group are
+        scored by the fold model that held the group out.
     strict : bool, default=True
         Raise instead of warn when the out-of-sample guarantee would be
         silently broken (leaky or partial CV splitter, prediction IDs of a
@@ -862,8 +863,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
     cv_results_ : dict
         Overall and per-fold metrics.
     group_to_fold_ : dict or None
-        Mapping from group to fold index (``group_col`` only); used by
-        ``refresh``.
+        Mapping from group to fold index (``group_col`` only).
     refresh_info_ : dict
         Summary of the last ``refresh`` call (only after ``refresh``).
     n_features_in_ : int
@@ -873,7 +873,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
     last_routing_ : dict
         Routing statistics of the most recent ``predict`` /
         ``predict_proba`` / ``decision_function`` call: ``n_rows``,
-        ``n_seen``, ``n_general`` (rows with unseen IDs, scored by the
+        ``n_seen``, ``n_general`` (rows with an unseen ID and group, scored by the
         general model), ``share_general`` and per-fold ``fold_counts``.
         Set by prediction calls only; see also ``routing_report``.
     """

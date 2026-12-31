@@ -226,15 +226,6 @@ def route_ids(id_to_fold: dict[Any, int], ids: Any) -> np.ndarray:
     return np.fromiter(map(id_to_fold.get, keys, repeat(-1)), dtype=np.int64, count=len(keys))
 
 
-def route_subfolds(
-    id_to_subfold: dict[Any, tuple[int, int]], ids: Any
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fold and calibration sub-fold of each ID, ``(-1, -1)`` for unseen IDs."""
-    pairs = [id_to_subfold.get(key, (-1, -1)) for key in id_keys(ids)]
-    table = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
-    return table[:, 0], table[:, 1]
-
-
 # ----------------------------------------------------------------------
 # State written by outofsample <= 1.1.0
 # ----------------------------------------------------------------------

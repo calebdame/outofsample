@@ -16,7 +16,7 @@ import pandas as pd
 from sklearn.base import clone
 
 from ._routing import migrate_pipeline_state
-from ._rows import fit_rows, predict_rows, route_rows
+from ._rows import fit_rows, predict_rows, route_rows, with_group_column
 
 
 def predict_oos(
@@ -537,8 +537,11 @@ class OOSPipeline:
         final = self.final_estimator_
         names = getattr(final, "feature_names_in_", None)
         if names is not None and all(isinstance(c, str) for c in names):
-            return pd.DataFrame(final_features, columns=[str(c) for c in names]), id_array
-        return pd.DataFrame(final_features), id_array
+            frame = pd.DataFrame(final_features, columns=[str(c) for c in names])
+        else:
+            frame = pd.DataFrame(final_features)
+        # The final estimator routes new rows of known groups by their group
+        return with_group_column(self, frame, rows), id_array
 
     # ------------------------------------------------------------------
     # Prediction

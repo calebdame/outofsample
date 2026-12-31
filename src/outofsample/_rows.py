@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 
-from ._routing import as_id_array, route_ids
+from ._routing import as_id_array, id_keys, route_ids
 from ._validation import (
     check_id_kind,
     extract_ids_and_features,
@@ -158,6 +158,7 @@ def predict_rows(
     rows = _split(X, est, ids, use_index=use_index)
     if check:
         check_ids(est, rows.ids)
+        _check_groups(est, rows.groups)
     return rows
 
 
@@ -181,6 +182,18 @@ def _check_positions(est: Any, source: dict[str, Any], n_rows: int, *, new_rows:
     warnings.warn(message, UserWarning, stacklevel=5)
 
 
+def _check_groups(est: Any, groups: np.ndarray | None) -> None:
+    """Refuse groups of another type than the training groups, which never match."""
+    known = getattr(est, "group_to_fold_", None) or getattr(est, "_bag_group_to_row_", None)
+    if not known or groups is None:
+        return
+    groups = groups[~pd.isna(groups)]
+    if len(groups):
+        check_id_kind(
+            id_kind(list(known)), groups, strict=getattr(est, "strict", True), what="group"
+        )
+
+
 def check_ids(est: Any, ids: np.ndarray) -> None:
     """Raise (``strict``) or warn when prediction IDs cannot match training IDs."""
     kind = fitted_id_kind(est)
@@ -188,6 +201,58 @@ def check_ids(est: Any, ids: np.ndarray) -> None:
         check_id_kind(kind, ids, strict=getattr(est, "strict", True))
 
 
+def look_up(rows: Rows, by_id: dict[Any, int], by_group: dict[Any, int] | None) -> np.ndarray:
+    """Look rows up by ID and, for unseen IDs, by group.
+
+    A new row of a known group belongs with the rows of that group: any
+    other model was trained on them.
+
+    Args:
+        rows: The prediction rows.
+        by_id: Mapping from ID key to a non-negative number.
+        by_group: The same for groups, or None.
+
+    Returns:
+        ``int64`` array, ``-1`` for rows with an unseen ID and group.
+    """
+    found = route_ids(by_id, rows.ids)
+    if by_group and rows.groups is not None:
+        unseen = np.flatnonzero(found < 0)
+        unseen = unseen[~pd.isna(rows.groups[unseen])]
+        found[unseen] = route_ids(by_group, rows.groups[unseen])
+    return found
+
+
 def route_rows(est: Any, rows: Rows) -> np.ndarray:
-    """Fold that held each row out during training, ``-1`` for unseen IDs."""
-    return route_ids(est.id_to_fold_, rows.ids)
+    """Fold that held each row (or its group) out in training, ``-1`` if none did."""
+    return look_up(rows, est.id_to_fold_, getattr(est, "group_to_fold_", None))
+
+
+def with_group_column(est: Any, features: pd.DataFrame, rows: Rows) -> pd.DataFrame:
+    """Features plus the group column, as input for an inner wrapper."""
+    if rows.groups is None:
+        return features
+    return features.assign(**{str(est.group_col): rows.groups})
+
+
+def subfold_maps(
+    ids: np.ndarray, groups: np.ndarray | None, sub_folds: list[tuple[int, int]]
+) -> tuple[dict[Any, tuple[int, int]], dict[Any, tuple[int, int]] | None]:
+    """Map the held-out IDs and groups to their ``(fold, sub_fold)``."""
+    by_id = dict(zip(id_keys(ids), sub_folds, strict=True))
+    if groups is None:
+        return by_id, None
+    return by_id, dict(zip(id_keys(groups), sub_folds, strict=True))
+
+
+def route_subfolds(est: Any, rows: Rows) -> tuple[np.ndarray, np.ndarray]:
+    """Fold and sub-fold of each row, ``(-1, -1)`` for unseen IDs and groups."""
+    pairs = [est._id_to_subfold_.get(key, (-1, -1)) for key in id_keys(rows.ids)]
+    by_group = getattr(est, "_group_to_subfold_", None)
+    if by_group and rows.groups is not None:
+        missing = pd.isna(rows.groups)
+        for i, group in enumerate(id_keys(rows.groups)):
+            if pairs[i][0] < 0 and not missing[i]:
+                pairs[i] = by_group.get(group, (-1, -1))
+    table = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    return table[:, 0], table[:, 1]
