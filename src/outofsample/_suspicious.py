@@ -69,7 +69,8 @@ def suspicious_rows(
         difficulty, so that a large residual counts for less where large
         residuals are normal. The difficulty is the out-of-sample prediction
         of the absolute residual by a copy of ``model`` that is fitted on the
-        rows given here, which costs as much as fitting ``model`` once more.
+        rows given here, which costs as much as fitting ``model`` once more
+        (all repeats of an ``OOSRepeated``, the whole search of an ``OOSSearch``).
         ``False`` ranks by the absolute residual.
 
     Returns

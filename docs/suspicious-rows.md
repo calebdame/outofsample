@@ -135,6 +135,7 @@ Limits for regression:
 
 - Most `swap` errors cannot be found by any method: the value of another row is often a plausible value. Small errors (`shift1`) are found half of the time at best.
 - A target that is unusual but correct ranks as high as a wrong one.
+- **Cost of `scale=True`.** The difficulty model is a copy of the whole wrapper, so the call takes as long as `fit`. With `OOSRepeated` that is `n_repeats` times the fit of one wrapper, and with `OOSSearch` the search runs again. Use `scale=False` if that is too long; classification needs no extra fit.
 - The difficulty model is fitted on the rows passed in. With few rows it is poor; use `scale=False` then. With `random_state=None` on the wrapper its folds change from call to call, and so does the order of close rows.
 - Corrupted targets also distort the model that scores the other rows. A few very large errors can hide smaller ones.
 

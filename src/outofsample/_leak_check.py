@@ -420,13 +420,19 @@ def _unit_folds(units: np.ndarray, n_folds: int, rng: np.random.Generator) -> np
     return fold_of_unit[inverse]
 
 
-def _n_split(units: np.ndarray, folds: np.ndarray) -> tuple[int, int]:
-    """Number of units with rows in several folds, and number of rows in them."""
-    routed = folds >= 0
-    frame = pd.DataFrame({"u": units[routed], "f": folds[routed]})
-    n_folds = frame.groupby("u")["f"].nunique()
-    split = n_folds.index[n_folds.to_numpy() > 1]
-    return len(split), int(frame["u"].isin(split).sum())
+def _n_split(units: np.ndarray, *fold_sets: np.ndarray) -> tuple[int, int]:
+    """Number of units with rows in several folds, and number of rows in them.
+
+    Several fold sets are the splits of ``OOSRepeated``. A unit counts when one
+    of them splits it.
+    """
+    split: set[int] = set()
+    for folds in fold_sets:
+        routed = folds >= 0
+        n_folds = pd.Series(folds[routed]).groupby(units[routed]).nunique()
+        split.update(n_folds.index[n_folds.to_numpy() > 1].tolist())
+    in_split = np.isin(units, np.array(sorted(split), dtype=units.dtype))
+    return len(split), int(np.count_nonzero(in_split & (fold_sets[0] >= 0)))
 
 
 def _time_blocks(times: np.ndarray, n_blocks: int) -> np.ndarray:
@@ -1175,6 +1181,8 @@ def _base_estimator(wrapper: Any) -> Any:
             return None
         return Pipeline([*front, (name, inner)]) if front else inner
     inner = wrapper.get_params(deep=False).get("estimator")
+    if inner is not None and _is_wrapper(inner):  # OOSRepeated or OOSSearch around a wrapper
+        return _base_estimator(inner)
     return inner if hasattr(inner, "fit") else None
 
 
@@ -1419,7 +1427,13 @@ def leak_check(
 
     # --- the evaluation under test -------------------------------------
     if subject.wrapper is not None:
-        folds = np.asarray(route_rows(subject.owner, _owner_rows(subject, X, ids)), dtype=np.int64)
+        rows = _owner_rows(subject, X, ids)
+        # OOSRepeated has one split per repeat, other wrappers have one
+        owners = [_router(repeat)[0] for repeat in getattr(subject.wrapper, "repeats_", ())]
+        fold_sets = [
+            np.asarray(route_rows(owner, rows), dtype=np.int64)
+            for owner in owners or [subject.owner]
+        ]
         kwargs = {} if ids is None else {"ids": ids}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -1429,12 +1443,12 @@ def leak_check(
         if not scored.all():
             # Rows without an out-of-sample score (e.g. before the first time fold)
             scores["n_unscored"] = int((~scored).sum())
-            folds = np.where(scored, folds, -2)
+            fold_sets = [np.where(scored, folds, -2) for folds in fold_sets]
         scores["evaluated"] = metric.fn(y_num[scored], evaluated_pred[scored])
         scores["evaluated_folds"] = f"folds of the {type(subject.wrapper).__name__}"
     else:
         assert engine is not None
-        folds = engine.plain_folds
+        fold_sets = [engine.plain_folds]
         scores["evaluated"], evaluated_pred = engine.plain()
         scores["evaluated_folds"] = "random folds"
         scored = np.ones(n, dtype=bool)
@@ -1484,7 +1498,7 @@ def leak_check(
         ``beyond``: units that are known already (IDs, groups); the effect is
         then measured against folds that keep those together.
         """
-        n_units, n_rows = _n_split(units, folds)
+        n_units, n_rows = _n_split(units, *fold_sets)
         evidence = {**evidence, "n_units_split": n_units, "n_rows_in_split_units": n_rows}
         if n_units == 0:
             passed.append(check)
@@ -1534,7 +1548,9 @@ def leak_check(
         if subject.wrapper is None:
             skipped["routing"] = "needs an outofsample wrapper"
         else:
-            _check_routing(subject, folds, metric, y_num, evaluated_pred, tolerance, add, passed)
+            _check_routing(
+                subject, fold_sets[0], metric, y_num, evaluated_pred, tolerance, add, passed
+            )
 
     # --- pipeline ---------------------------------------------------------
     if "pipeline" in selected:
@@ -1683,8 +1699,10 @@ def leak_check(
                 "duplicates",
                 _merge_units(dup_units, declared),
                 "have an exact copy" + (" with another ID" if subject.explicit_ids else ""),
-                "Remove the copies, or give them one ID or group so that they share a fold. "
-                "If equal rows are normal for this data, ignore this.",
+                "Look at some of them. If one record is stored several times, remove the copies, "
+                "or give them one ID or group so that they share a fold. If different cases "
+                "happen to have equal values, and new data will repeat old rows in the same way, "
+                "the copies are legitimate and the score is right for such data: keep them.",
                 beyond=declared,
                 screen=True,
                 **evidence,
@@ -1741,7 +1759,7 @@ def leak_check(
     if "time" in selected:
         if subject.times is None:
             skipped["time"] = "no time_col"
-        elif _folds_follow_time(subject.times, folds):
+        elif all(_folds_follow_time(subject.times, folds) for folds in fold_sets):
             passed.append("time")
         elif engine is None:
             skipped["time"] = "the effect on the score cannot be measured for this wrapper"

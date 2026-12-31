@@ -88,7 +88,7 @@ pipe.predict(X)
 
 Each fold has its own chain, fitted on the other folds, that transforms and scores the rows of the fold. A general chain fitted on all rows scores new rows. The features therefore always match the model that uses them, also for PCA, clustering or one-hot encoding, whose output columns depend on the training rows. No step has seen the rows it scores, so steps that use the target (`TargetEncoder`, `SelectKBest`) do not leak, also inside a `ColumnTransformer` or an sklearn `Pipeline`. The ID and group columns are never passed to the steps.
 
-With an estimator as the last step this gives the same results as `OOSClassifier(sklearn.pipeline.Pipeline(steps))`. `OOSPipeline` also works with every other wrapper as the last step (calibrated, conformal, CQR, prediction sets, PU, stacking), and with `clone`, `GridSearchCV` and `set_params(clf__max_depth=5)`:
+With an estimator as the last step this gives the same results as `OOSClassifier(sklearn.pipeline.Pipeline(steps))`. `OOSPipeline` also works with every other wrapper as the last step (calibrated, conformal, CQR, prediction sets, best cutoff, PU, stacking), and with `clone`, `GridSearchCV` and `set_params(clf__max_depth=5)`:
 
 ```python
 from outofsample import OOSCalibratedClassifier, OOSConformalRegressor
@@ -152,7 +152,7 @@ search.optimistic_score_     # the usual best cross-validated score, for compari
 search.summary()             # chosen parameters and scores per fold
 ```
 
-New rows use a general model tuned on all rows. Repeated IDs and groups stay together in the inner folds, and with `TimeFolds` the inner folds are in time order too. The estimator can also be an `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalClassifier` or `OOSPipeline` (names like `clf__max_depth`), and `OOSSearch` can be the last step of an `OOSPipeline`; the other steps are then refitted in the inner folds.
+New rows use a general model tuned on all rows. Repeated IDs and groups stay together in the inner folds, and with `TimeFolds` the inner folds are in time order too. The estimator can also be an `OOSCalibratedClassifier`, `OOSConformalRegressor`, `OOSConformalClassifier`, `OOSThresholdClassifier` or `OOSPipeline` (names like `clf__max_depth`), and `OOSSearch` can be the last step of an `OOSPipeline`; the other steps are then refitted in the inner folds.
 
 The honest score is that of the whole procedure "search, then fit". If the folds choose very different parameters, the search is mostly fitting noise. The search costs `(cv + 1) * candidates * inner_cv` fits; `n_jobs` runs the folds in parallel.
 
@@ -167,7 +167,7 @@ model = OOSRepeated(OOSCalibratedClassifier(RandomForestClassifier()), n_repeats
 model.fit(X, y)
 model.predict_proba(X)       # mean of 5 out-of-sample probabilities per row
 model.spread(X)              # their standard deviation
-model.cv_results_            # metrics of the average, and of every repeat
+model.cv_results_            # metrics of the average, of every repeat and of all folds
 ```
 
 It works around every wrapper except `OOSTransformer`, and around `OOSPipeline`, `OOSSearch` and plain estimators. Intervals are combined through the median of their ends, prediction sets through a majority vote. In theory a majority of `1 - alpha` sets covers with at least `1 - 2 * alpha`; repeats on the same data agree so much that the coverage stays about `1 - alpha`.

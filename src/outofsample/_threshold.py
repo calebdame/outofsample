@@ -178,8 +178,10 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         as they are and gives no intervals.
     confidence_level : float, default=0.95
         Level of ``best_score_interval_`` and ``best_threshold_interval_``.
-    id_col, cv, random_state, stratified, verbose, group_col, strict, n_jobs
-        As in ``OOSClassifier``. ``random_state`` also seeds the resamples.
+    id_col, cv, random_state, stratified, verbose, group_col, strict, n_jobs, new_rows
+        As in ``OOSClassifier``. With ``new_rows="average"`` the cutoff, chosen on the
+        scores of single fold models, is applied to their mean.
+        ``random_state`` also seeds the resamples.
 
     Attributes
     ----------
@@ -231,6 +233,7 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         self.estimator = estimator
         self.scoring = scoring
@@ -247,6 +250,7 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "best_threshold_")
@@ -321,6 +325,7 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
     def _scores(self, X: Any, ids: Any | None) -> np.ndarray:
         """Score of the positive class for every row, from the routed models."""
         inner = self.oos_classifier_
+        inner.new_rows = self.new_rows
         if self._response_method_ == "predict_proba":
             column = int(np.flatnonzero(self.classes_ == self._pos_label_)[0])
             return np.asarray(inner.predict_proba(X, ids=ids), dtype=float)[:, column]
@@ -373,6 +378,7 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         inner.fit(X, y_arr, ids=ids, **fit_params)
         classes = inner.classes_
@@ -532,12 +538,14 @@ class OOSThresholdClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Class probabilities of the inner classifier (the cutoff does not change them)."""
         check_is_fitted(self)
+        self.oos_classifier_.new_rows = self.new_rows
         return self.oos_classifier_.predict_proba(X, ids=ids)
 
     @if_estimator_has("decision_function")
     def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Decision scores of the inner classifier."""
         check_is_fitted(self)
+        self.oos_classifier_.new_rows = self.new_rows
         return self.oos_classifier_.decision_function(X, ids=ids)
 
     def score(self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any = None) -> float:

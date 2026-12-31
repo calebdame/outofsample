@@ -174,7 +174,8 @@ class OOSSearch(DelegatingWrapper):
     Args:
         estimator: Estimator to tune, an ``OOSClassifier``, ``OOSRegressor``,
             ``OOSCalibratedClassifier``, ``OOSConformalRegressor`` or
-            ``OOSConformalClassifier`` around it, or an ``OOSPipeline`` that
+            ``OOSConformalClassifier`` or
+            ``OOSThresholdClassifier`` around it, or an ``OOSPipeline`` that
             ends in one of these.
         param_space: Parameters to try. Without ``n_iter`` a grid: a dict of
             lists, or a list of such dicts. With ``n_iter`` lists or
@@ -400,9 +401,16 @@ def _is_tunable(wrapper: Any) -> bool:
     from ._calibration import OOSCalibratedClassifier
     from ._conformal_classifier import OOSConformalClassifier
     from ._intervals import OOSConformalRegressor
+    from ._threshold import OOSThresholdClassifier
 
     return isinstance(
-        wrapper, (OOSCalibratedClassifier, OOSConformalClassifier, OOSConformalRegressor)
+        wrapper,
+        (
+            OOSCalibratedClassifier,
+            OOSConformalClassifier,
+            OOSConformalRegressor,
+            OOSThresholdClassifier,
+        ),
     )
 
 

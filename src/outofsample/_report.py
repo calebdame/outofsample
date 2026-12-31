@@ -17,8 +17,10 @@ import pandas as pd
 
 from ._diagnostics import routing_report
 from ._estimators import _OOSBase
+from ._facade import DelegatingWrapper
 from ._metrics import compute_fold_metrics, resolve_scoring
 from ._polars import to_numpy, to_pandas
+from ._repeated import OOSRepeated
 from ._rows import predict_rows
 from ._suspicious import suspicious_rows
 from ._validation import validate_target
@@ -229,7 +231,9 @@ def _describe(model: Any) -> str:
 
 def _base(model: Any, X: Any, ids: Any | None) -> tuple[Any, Any, Any]:
     """The base wrapper whose scores are in ``cv_results_``, and its input."""
-    if hasattr(model, "steps") and hasattr(model, "_inner_input"):  # OOSPipeline
+    if isinstance(model, OOSRepeated):  # its scores are those of the averaged predictions
+        return model, X, ids
+    if isinstance(model, DelegatingWrapper):  # OOSPipeline, OOSSearch
         frame, id_array = model._inner_input(X, ids)
         return _base(model.final_estimator_, frame, id_array)
     for name in ("oos_classifier_", "oos_regressor_"):
@@ -294,10 +298,16 @@ def _add_scores(
     report.scores = table
 
     general = getattr(base, "general_model_", None)
+    if isinstance(base, OOSRepeated):
+        first = base.final_estimator_
+        while isinstance(first, DelegatingWrapper):
+            first = first.final_estimator_
+        # A calibrated or conformal wrapper changes the output of its general model
+        general = first.general_model_ if isinstance(first, _OOSBase) else None
     if general is None:
         report.not_applicable["training scores"] = (
-            "the model has no single model for new rows (new_rows='average' or a wrapper "
-            "without one), so there is no training score to compare with"
+            "the model has no single model for new rows whose scores can be compared "
+            "(new_rows='average', or OOSRepeated around a calibrated or conformal wrapper)"
         )
         return
     features = predict_rows(base, X, ids, check=False).features
@@ -361,7 +371,10 @@ def _add_intervals(report: ModelReport, model: Any, X: Any, y: np.ndarray, ids: 
             "the model has no intervals or prediction sets with a coverage method"
         )
         return
-    report.intervals = {"target_coverage": 1 - float(model.alpha), **numbers}
+    owner = model
+    while isinstance(owner, DelegatingWrapper):  # the wrapper inside knows its alpha
+        owner = owner.final_estimator_
+    report.intervals = {"target_coverage": 1 - float(owner.alpha), **numbers}
 
 
 def _take(values: Any, rows: np.ndarray) -> Any:
