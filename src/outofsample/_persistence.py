@@ -119,6 +119,8 @@ _CQR_ATTRS = (
     "general_upper_quantile_",
 )
 _CONFORMAL_CLASSIFIER_ATTRS = (
+    "_own_mass_",
+    "_draw_seed_",
     "classes_",
     "n_features_in_",
     "feature_names_in_",
