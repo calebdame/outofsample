@@ -5,25 +5,29 @@ are labeled (``s = 1``) and everything else is unlabeled (``s = 0``).
 Implements:
 
 - **Elkan-Noto (2008)**: fit an OOS classifier for ``P(s=1|x)``, estimate the
-  labeling propensity ``c = P(s=1|y=1)`` from out-of-sample scores of the
-  labeled positives, and correct ``P(y=1|x) = P(s=1|x) / c``. Assumes SCAR
-  (labels selected completely at random among positives). The OOS machinery
-  makes the required held-out scores free and leak-proof, and the calibration
-  module supplies the calibrated probabilities the correction relies on.
+  labeling propensity ``c = P(s=1|y=1)`` from the out-of-sample scores, and
+  correct ``P(y=1|x) = P(s=1|x) / c``. Assumes SCAR (labels selected
+  completely at random among positives). The OOS machinery makes the required
+  held-out scores free and leak-proof, and the calibration module supplies
+  the calibrated probabilities the correction relies on.
 - **Bagging PU (Mordelet & Vert 2014)**: an ensemble over bags built from a
   subsample of labeled positives plus a random draw of unlabeled rows treated
   as negatives. Each row is scored only by bags that did not train on it
   (out-of-bag), and the spread of its bag scores yields percentile —
   hence naturally asymmetric — uncertainty bands.
+- **Propensity and class prior** (``_prior``): ``c`` is the labeled share of
+  the purest top region of the out-of-sample ranking, the class prior is
+  ``P(s=1) / c``. Exact when some region of the feature space holds only
+  positives; otherwise the prior is an upper bound.
 - **Iterative refinement** (self-training / pseudo-labeling, in the spirit of
   two-step PU methods and confident learning): repeatedly flip the most
   confident unlabeled rows to positive, gated by the corrected OOS
   probability (or the CI *lower* bound for bagging), monitored on a masked
   holdout of labeled positives, stopping on diminishing returns.
 
-All confidence intervals are percentile-based (bootstrap for ``c``/``prior``,
-bag-score percentiles for per-sample bands) and therefore support asymmetric
-uncertainty without any symmetry assumption.
+The intervals of ``c`` and the prior are asymmetric (score intervals of a
+labeled share, or a percentile bootstrap for the Elkan-Noto estimators), and
+so are the per-sample bands (bag-score percentiles).
 """
 
 from __future__ import annotations
@@ -104,16 +108,32 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         verbose: Verbosity for the inner OOS classifier.
         group_col: Group column. All rows of a group share a fold, or for
             ``method="bagging"`` are in or out of a bag together.
-        c_estimator: Propensity estimator: ``"e1"`` (mean), ``"e3"`` (max),
-            ``"quantile"``, or ``"auto"`` (pick by masked-holdout validation;
-            requires ``mask_frac > 0``).
+        c_estimator: Estimator of the labeling propensity ``c``, which also
+            sets the class prior ``P(s=1) / c``:
+
+            - ``"top"`` (default) — the largest labeled share among the
+              best-scored rows, with one standard error taken off. Uses only
+              the ranking of the out-of-sample scores. Right when some region
+              of the feature space holds only positives; otherwise ``c_`` is
+              too small and ``prior_`` too large (see Note).
+            - ``"e1"`` — mean calibrated score of the labeled positives
+              (Elkan-Noto). Equals ``c`` times the average of ``P(y=1|x)``
+              over the positives, so it is too small whenever the classes
+              overlap: on public datasets the prior came out about twice too
+              large. ``"e3"`` (maximum) and ``"quantile"`` are less biased
+              and noisier.
+            - ``"auto"`` — ``"e1"``, ``"e3"`` or ``"quantile"``, picked by
+              masked-holdout validation (requires ``mask_frac > 0``).
         c_quantile: Quantile level for ``c_estimator="quantile"``.
         prior: Known class prior P(y=1). When given, ``c`` is derived as
-            ``mean(s) / prior`` (SCAR identity) instead of estimated.
+            ``mean(s) / prior`` (SCAR identity) instead of estimated. Pass it
+            whenever you know it: no estimator can replace it when no region
+            holds only positives.
         calibration_method: Calibration for the inner classifier
             (Elkan-Noto only). Any ``OOSCalibratedClassifier`` method, or
-            None for raw probabilities. The Elkan-Noto correction assumes
-            calibrated scores, so the default is ``"platt"``.
+            None for raw probabilities. The correction ``P(s=1|x) / c``
+            assumes calibrated scores; the default ``"isotonic"`` gave the
+            best corrected probabilities on public datasets.
         n_bags: Number of bags for ``method="bagging"``.
         bag_size: Unlabeled rows sampled per bag. Default: number of
             labeled positives. At most 80% of the unlabeled rows are used, so
@@ -124,9 +144,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         mask_frac: Fraction of labeled positives hidden (relabeled as
             unlabeled) for internal validation. Drives ``c_estimator="auto"``
             selection and the refinement stopping rule. 0 disables masking.
-        n_bootstrap: Bootstrap resamples for the ``c_``/``prior_`` CIs.
-        ci_alpha: Miscoverage for all CIs (0.1 = 90% percentile intervals,
-            asymmetric by construction).
+        n_bootstrap: Bootstrap resamples for the ``c_``/``prior_`` CIs of the
+            Elkan-Noto estimators and of a given ``prior``.
+        ci_alpha: Miscoverage for all CIs (0.1 = 90% intervals, asymmetric
+            by construction).
         refine_rounds: Maximum iterative-refinement rounds. 0 disables.
         flip_rate: Maximum fraction of currently-unlabeled rows flipped to
             positive per round.
@@ -143,6 +164,28 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             produce in-sample scores).
 
     Note:
+        What ``prior_`` can and cannot tell. PU data alone do not determine
+        the class prior. With labels selected at random among the positives
+        they determine the largest prior that is possible, and that is what
+        ``prior_`` estimates. It equals the true prior when some region of
+        the feature space holds only positives (the best-scored rows are all
+        positive). When even the best-scored rows are a mix, ``prior_`` is
+        too large by the factor 1 / (share of positives among them), and no
+        estimator can do better without more information. The data cannot
+        show which case applies. A ``UserWarning`` is raised when the
+        interval is wide (more than 0.3) or reaches 1.
+
+        Measured on 19 public datasets with 5% to 50% of the positives
+        labeled (3852 problems, random forest and gradient boosting): mean
+        absolute error of ``prior_`` 0.04 to 0.05 where the best-scored 1% of
+        the rows were at least 95% positive, 0.08 for 80% to 95%, 0.22 below
+        80%; ``"e1"`` gave 0.10 to 0.16, 0.24 and 0.46.
+
+        If labeled positives are easier to recognize than the other
+        positives (labels not selected at random), ``c_`` is too large and
+        ``prior_`` too small.
+
+    Note:
         With ``refine_rounds > 0``, the final ``c_`` is estimated against the
         refined (pseudo-labeled) positive set, not the original SCAR labels —
         flipping confident rows into the positives weakens the strict SCAR
@@ -150,13 +193,26 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
     Attributes:
         c_: Estimated labeling propensity P(s=1|y=1).
-        c_ci_: Percentile bootstrap CI for ``c_`` (asymmetric).
+        c_ci_: Interval for ``c_`` (asymmetric). For ``"top"``: the lower end
+            holds whenever labels are selected at random; the upper end
+            assumes that the best-scored rows are all positive.
         prior_: Estimated (or provided) class prior P(y=1).
-        prior_ci_: Percentile bootstrap CI for ``prior_``.
+        prior_ci_: Interval for ``prior_``, ``P(s=1)`` divided by the ends of
+            ``c_ci_``. For ``"top"`` the upper end holds whenever labels are
+            selected at random (the true prior was below it in 99% of the
+            measured problems); the lower end assumes a region with only
+            positives (coverage of the whole interval 90% to 95% then, 56%
+            where the best-scored rows were less than 80% positive). For the
+            Elkan-Noto estimators it is a percentile bootstrap of the scores
+            and covers only their sampling noise, not the bias of the
+            estimator.
         c_estimator_: The resolved propensity estimator.
-        oos_scores_: Raw OOS scores P(s=1|x) in input row order.
+        oos_scores_: OOS scores P(s=1|x) in input row order.
         pu_validation_: Internal validation metrics (Lee-Liu criterion,
-            labeled/masked recall, per-candidate scores for ``auto``).
+            labeled/masked recall, per-candidate scores for ``auto``) and,
+            for ``"top"``, ``c_region``: the number of best-scored ``rows``
+            the estimate of ``c`` rests on and the ``labeled`` rows among
+            them.
         refine_history_: Per-round refinement records.
         flipped_ids_: IDs flipped from unlabeled to positive by refinement.
         pu_estimator_: The fitted inner model (OOS classifier for
@@ -170,6 +226,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         >>> model.fit(X, s)              # s: 1 = labeled positive, 0 = unlabeled
         >>> model.predict_proba(X)       # corrected P(y=1|x)
         >>> model.c_, model.c_ci_        # propensity with asymmetric CI
+        >>> model.prior_, model.prior_ci_  # class prior (an upper bound, see Note)
         >>> model.predict_uncertainty(X) # per-sample [lower, upper]
     """
 
@@ -444,7 +501,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         """Venn-ABERS probability intervals for P(y=1|x), c-CI adjusted.
 
         Combines the inner classifier's Venn-ABERS interval [p0, p1] with
-        the bootstrap CI of the propensity: ``[p0/c_hi, p1/c_lo]``, clipped
+        the interval of the propensity: ``[p0/c_hi, p1/c_lo]``, clipped
         to [0, 1]. Asymmetric by construction and always contains the point
         estimate from ``predict_proba``.
 
@@ -476,7 +533,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     def predict_uncertainty(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Per-sample percentile intervals for the corrected probability.
 
-        For Elkan-Noto, the interval propagates the bootstrap CI of ``c``:
+        For Elkan-Noto, the interval propagates the interval of ``c``:
         ``[g/c_hi, g/c_lo]``. For bagging, per-sample bag-score percentiles
         are combined with the ``c`` CI. Both are asymmetric around the point
         estimate by construction; the interval always contains it.
@@ -1033,9 +1090,12 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     ) -> tuple[tuple[float, float], tuple[float, float]]:
         """Percentile bootstrap CIs for c and the prior (asymmetric).
 
-        Resamples the labeled-positive scores for ``c`` and, jointly, all
-        scores for ``E[g]`` so the prior CI reflects both sources. The
-        interval is widened, if needed, to contain the point estimate.
+        For the Elkan-Noto estimators and a given prior. Resamples the
+        labeled-positive scores for ``c`` and, jointly, all scores for
+        ``E[g]`` so the prior CI reflects both sources. The interval is
+        widened, if needed, to contain the point estimate. It shows the
+        sampling noise of the scores only: the bias of ``"e1"`` under class
+        overlap is not in it.
         """
         n = len(scores)
         a = self.ci_alpha
