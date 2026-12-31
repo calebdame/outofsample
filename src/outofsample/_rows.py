@@ -251,24 +251,28 @@ def with_group_column(est: Any, features: pd.DataFrame, rows: Rows) -> pd.DataFr
     return features.assign(**{str(est.group_col): rows.groups})
 
 
-def subfold_maps(
-    ids: np.ndarray, groups: np.ndarray | None, sub_folds: list[tuple[int, int]]
-) -> tuple[dict[Any, tuple[int, int]], dict[Any, tuple[int, int]] | None]:
-    """Map the held-out IDs and groups to their ``(fold, sub_fold)``."""
-    by_id = dict(zip(id_keys(ids), sub_folds, strict=True))
-    if groups is None:
-        return by_id, None
-    return by_id, dict(zip(id_keys(groups), sub_folds, strict=True))
+def record_subfolds(
+    est: Any, ids: np.ndarray, groups: np.ndarray | None, codes: np.ndarray, n_sub: int
+) -> None:
+    """Store the sub-fold of every held-out ID and group on ``est``.
+
+    Args:
+        est: Wrapper being fitted.
+        ids: Held-out IDs.
+        groups: Their groups, or None.
+        codes: ``fold * n_sub + sub_fold`` of each row.
+        n_sub: Number of sub-folds per fold.
+    """
+    numbers = codes.tolist()
+    est._n_sub_ = n_sub
+    est._id_to_subfold_ = dict(zip(id_keys(ids), numbers, strict=True))
+    est._group_to_subfold_ = (
+        None if groups is None else dict(zip(id_keys(groups), numbers, strict=True))
+    )
 
 
 def route_subfolds(est: Any, rows: Rows) -> tuple[np.ndarray, np.ndarray]:
     """Fold and sub-fold of each row, ``(-1, -1)`` for unseen IDs and groups."""
-    pairs = [est._id_to_subfold_.get(key, (-1, -1)) for key in id_keys(rows.ids)]
-    by_group = getattr(est, "_group_to_subfold_", None)
-    if by_group and rows.groups is not None:
-        missing = pd.isna(rows.groups)
-        for i, group in enumerate(id_keys(rows.groups)):
-            if pairs[i][0] < 0 and not missing[i]:
-                pairs[i] = by_group.get(group, (-1, -1))
-    table = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
-    return table[:, 0], table[:, 1]
+    codes = look_up(rows, est._id_to_subfold_, getattr(est, "_group_to_subfold_", None))
+    seen = codes >= 0
+    return np.where(seen, codes // est._n_sub_, -1), np.where(seen, codes % est._n_sub_, -1)

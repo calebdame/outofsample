@@ -198,7 +198,7 @@ stack.get_oos_predictions()     # same values, computed during fit
 stack.transform(X)              # the meta-features each row is scored with
 ```
 
-Each training row in fold k is scored by the base models fitted without fold k and the fold-k meta-model. Plain stacking would train that meta-model on base predictions from models that saw fold k's targets (second-order leakage), so the fold-k meta-model is instead trained on *nested* cross-fitted base predictions: for every other fold j, the base estimators are refitted on the folds outside {k, j}. This costs `K * (K - 1)` extra fits per base estimator and needs `cv >= 3`; `nested=False` skips it but raises under `strict=True` because it leaks. Rows with unseen IDs go through the base general models and a general meta-model trained on the out-of-sample meta-features.
+Each training row in fold k is scored by the base models fitted without fold k and the fold-k meta-model. Plain stacking would train that meta-model on base predictions from models that saw fold k's targets (second-order leakage), so the fold-k meta-model is instead trained on *nested* cross-fitted base predictions: for every other fold j, the base estimators are refitted on the folds outside {k, j}. This costs `K * (K - 1) / 2` extra fits per base estimator (the model without folds {k, j} serves both meta-models) and needs `cv >= 3`; `nested=False` skips it but raises under `strict=True` because it leaks. Rows with unseen IDs go through the base general models and a general meta-model trained on the out-of-sample meta-features.
 
 | Parameter | Description |
 |---|---|

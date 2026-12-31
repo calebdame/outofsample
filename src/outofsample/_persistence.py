@@ -22,6 +22,7 @@ JSON in both formats.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import numbers
@@ -58,7 +59,7 @@ _CALIBRATED_ATTRS = (
     "calibrators_",
     "general_calibrator_",
     "_fold_cal_data_",
-    "_oos_to_cal_",
+    "_n_sub_",
     "_id_to_subfold_",
     "_group_to_subfold_",
     "best_calibration_method_",
@@ -74,7 +75,7 @@ _CONFORMAL_ATTRS = (
     "_fold_quantile_data_",
     "_id_to_subfold_",
     "_group_to_subfold_",
-    "_oos_to_subfold_",
+    "_n_sub_",
     "_subfold_train_pos_",
     "_hybrid_train_pos_",
     "conformal_scores_",
@@ -1147,12 +1148,9 @@ _RELEVANT_PACKAGES = frozenset(
 def _environment_metadata() -> dict[str, Any]:
     """Capture Python and relevant package version info."""
     packages = {}
-    for dist in metadata.distributions():
-        # __getitem__ (unlike .get) exists on PackageMetadata across all
-        # supported Python versions; missing keys yield None, not KeyError
-        name = dist.metadata["Name"]
-        if name and name in _RELEVANT_PACKAGES:
-            packages[name] = dist.version
+    for name in sorted(_RELEVANT_PACKAGES):
+        with contextlib.suppress(metadata.PackageNotFoundError):
+            packages[name] = metadata.version(name)
     return {
         "python_version": platform.python_version(),
         "packages": packages,

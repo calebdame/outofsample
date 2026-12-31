@@ -106,7 +106,7 @@ def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, An
     }
 
 
-def assemble(n_samples: int, parts: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+def assemble(n_samples: int, parts: list[tuple[Any, np.ndarray]]) -> np.ndarray:
     """Put per-fold outputs back into row order.
 
     Args:
@@ -169,13 +169,15 @@ def dispatch_predict(
     n_samples = len(X_features)
     unique_folds = np.unique(fold_indices)
 
-    parts: list[tuple[np.ndarray, Any]] = []
+    parts: list[tuple[Any, Any]] = []
     for fold in unique_folds:
-        mask = fold_indices == fold
+        # One model for all rows (e.g. only new IDs): no copies
+        single = len(unique_folds) == 1
+        mask = slice(None) if single else np.flatnonzero(fold_indices == fold)
         model = general_model if fold == -1 else models[fold]
         if isinstance(X_features, pd.DataFrame):
             # Preserve DataFrame type to avoid feature name warnings
-            X_slice = X_features.iloc[mask.nonzero()[0]]
+            X_slice = X_features if single else X_features.iloc[mask]
         else:
             assert X_arr is not None
             X_slice = X_arr[mask]

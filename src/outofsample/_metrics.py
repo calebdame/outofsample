@@ -18,6 +18,7 @@ from sklearn.metrics import (
     log_loss,
     mean_absolute_error,
     mean_squared_error,
+    precision_recall_fscore_support,
     precision_score,
     r2_score,
     recall_score,
@@ -188,11 +189,14 @@ def compute_fold_metrics(
         # Positive class is the greater label, matching predict_proba[:, 1]
         avg_kw = {"average": "binary", "pos_label": label_set[-1]}
     results: dict[str, float] = {}
+    prf_cache: dict[str, Any] = {}
 
     for display_name, metric_key in metric_map.items():
         try:
             if isinstance(metric_key, str):
-                val = _compute_metric(metric_key, y_true, y_pred, y_prob, label_set, avg_kw)
+                val = _prf_metric(metric_key, y_true, y_pred, avg_kw, prf_cache)
+                if val is None:
+                    val = _compute_metric(metric_key, y_true, y_pred, y_prob, label_set, avg_kw)
             else:
                 val = metric_key(y_true, y_pred)
             if val is not None:
@@ -205,6 +209,20 @@ def compute_fold_metrics(
             )
 
     return results
+
+
+_PRF_COLUMN = {"precision": 0, "recall": 1, "f1": 2}
+
+
+def _prf_metric(name: str, y_true: Any, y_pred: Any, avg_kw: dict[str, Any], cache: dict) -> Any:
+    """Precision, recall and F1 of one averaging mode from a single confusion pass."""
+    base, _, avg = name.partition("_")
+    if base not in _PRF_COLUMN or avg not in ("", "weighted", "macro"):
+        return None
+    if avg not in cache:
+        kw = avg_kw if avg == "" else {"average": avg}
+        cache[avg] = precision_recall_fscore_support(y_true, y_pred, **kw, zero_division=0)
+    return cache[avg][_PRF_COLUMN[base]]
 
 
 def _multioutput_metrics(

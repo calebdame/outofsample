@@ -25,7 +25,7 @@ from ._routing import (
     subfold_splits,
     unit_codes,
 )
-from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
+from ._rows import Rows, predict_rows, record_subfolds, route_rows, route_subfolds
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import (
     extract_ids_and_features,
@@ -36,6 +36,10 @@ from ._validation import (
 # Minimum scores per (fold, bin) cell before Mondrian falls back to the
 # corresponding non-Mondrian quantile
 _MIN_MONDRIAN_BIN = 30
+
+# CV+ searches one sorted residual list per fold up to this number of folds and
+# sorts all shifted residuals for more (leave-one-out)
+_MAX_CV_PLUS_LISTS = 50
 
 
 def conformal_ranks(n: int, alpha: float) -> tuple[int, int]:
@@ -110,6 +114,61 @@ def default_normalize_estimator(n_samples: int, random_state: Any) -> Any:
     # Scale depth with dataset size: log2(n) clamped to [4, 12]
     depth = min(max(int(np.log2(max(n_samples, 16))), 4), 12)
     return ExtraTreesRegressor(n_estimators=50, max_depth=depth, random_state=random_state)
+
+
+def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> np.ndarray:
+    """0-based ``k``-th smallest of ``{shifts[i, j] + r : r in lists[j]}`` for every row ``i``.
+
+    Bisects the value with sorted-list rank counts (O(K log n) per step and
+    row instead of O(n)), then selects exactly among the elements next to
+    the converged cut, so the returned value is one of the sums.
+    """
+    keep = [j for j, r in enumerate(lists) if len(r)]
+    lists = [lists[j] for j in keep]
+    shifts = shifts[:, keep]
+    lo = (shifts + np.array([r[0] for r in lists])).min(axis=1)
+    hi = (shifts + np.array([r[-1] for r in lists])).max(axis=1)
+    active = np.arange(len(shifts))
+    lo_c, hi_c = lo.copy(), hi.copy()
+
+    def counts(v: np.ndarray, s: np.ndarray) -> np.ndarray:
+        return np.column_stack(
+            [np.searchsorted(r, v - s[:, j], side="right") for j, r in enumerate(lists)]
+        )
+
+    # Invariant: rank(lo) <= k < rank(hi)
+    c_lo = np.zeros(shifts.shape, dtype=np.int64)
+    c_hi = np.broadcast_to(np.array([len(r) for r in lists]), shifts.shape).copy()
+    width = 16
+    tied = np.zeros(len(shifts), dtype=bool)  # more than ``width`` equal sums at the cut
+    for _ in range(80):
+        busy = (c_hi[active] - c_lo[active]).sum(axis=1) > width
+        active = active[busy]
+        if not len(active):
+            break
+        mid = 0.5 * (lo_c[active] + hi_c[active])
+        stuck = (mid <= lo_c[active]) | (mid >= hi_c[active])
+        tied[active[stuck]] = True
+        active, mid = active[~stuck], mid[~stuck]
+        if not len(active):
+            break
+        c = counts(mid, shifts[active])
+        above = c.sum(axis=1) > k
+        up, dn = active[above], active[~above]
+        hi_c[up], c_hi[up] = mid[above], c[above]
+        lo_c[dn], c_lo[dn] = mid[~above], c[~above]
+    # Exact selection in a window around the cut of every list
+    pad = 2
+    span = width + 2 * pad
+    start = np.maximum(c_lo - pad, 0)
+    cand = np.empty((len(shifts), len(lists) * span))
+    for j, r in enumerate(lists):
+        at = start[:, j, None] + np.arange(span)
+        vals = np.append(r, np.inf)[np.minimum(at, len(r))]
+        cand[:, j * span : (j + 1) * span] = shifts[:, j, None] + vals
+    cand.sort(axis=1)
+    at = np.where(tied, 0, k - start.sum(axis=1))
+    return np.where(tied, hi_c, cand[np.arange(len(shifts)), at])
 
 
 class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
@@ -591,7 +650,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         oos_units = unit_codes(oos_ids, oos_groups)
 
         self._fold_quantile_data_: list[list[tuple[float, np.ndarray]]] = []
-        self._oos_to_subfold_: dict[int, tuple[int, int]] = {}
+        codes = fold_indices * cv_cal  # fold * cv_cal + sub_fold
         # Quantile-source positions per fold/sub-fold, kept for any-alpha
         # recomputation at predict time
         self._subfold_train_pos_: list[list[np.ndarray]] = []
@@ -609,8 +668,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 q = self._conformal_quantile(abs_residuals[cross_mask])
                 self._fold_quantile_data_.append([(q, fold_positions)])
                 self._subfold_train_pos_.append([np.flatnonzero(cross_mask)])
-                for pos in fold_positions:
-                    self._oos_to_subfold_[pos] = (fold_i, 0)
                 continue
 
             sub_data: list[tuple[float, np.ndarray]] = []
@@ -622,16 +679,12 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 q = self._conformal_quantile(abs_residuals[train_pos])
                 sub_data.append((q, test_pos))
                 fold_train_pos.append(train_pos)
-                for pos in test_pos:
-                    self._oos_to_subfold_[pos] = (fold_i, sub_j)
+                codes[test_pos] += sub_j
 
             self._fold_quantile_data_.append(sub_data)
             self._subfold_train_pos_.append(fold_train_pos)
 
-        # ID and group to (fold, sub_fold) maps for predict-time routing
-        sub_folds = [self._oos_to_subfold_[pos] for pos in range(len(abs_residuals))]
-        self._id_to_subfold_, self._group_to_subfold_ = subfold_maps(oos_ids, oos_groups, sub_folds)
-
+        record_subfolds(self, oos_ids, oos_groups, codes, cv_cal)
         self._conformal_mode_ = "cv_calibrate"
 
     def _fit_residual_predictor(
@@ -860,46 +913,58 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             Array of shape ``(n_samples, 2)`` with columns [lower, upper].
         """
         check_is_fitted(self)
-        X_inner = self._strip_mondrian_col(X)
-        point_preds = self.oos_regressor_.predict(X_inner, ids=ids)
-
         if alpha is not None and not 0 < alpha < 1:
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+        return self._interval_from_parts(self._interval_parts(X, ids), alpha)
 
-        if self.interval_method == "cv_plus":
-            return self._predict_interval_cv_plus(X, ids, self.alpha if alpha is None else alpha)
-
+    def _interval_parts(self, X: Any, ids: Any | None) -> dict[str, Any]:
+        """Everything ``predict_interval`` needs that does not depend on alpha."""
+        X_inner = self._strip_mondrian_col(X)
+        parts: dict[str, Any] = {"point": self.oos_regressor_.predict(X_inner, ids=ids)}
         rows = predict_rows(self.oos_regressor_, X_inner, ids, check=False)
-
-        row_bins = None
+        if self.interval_method == "cv_plus":
+            parts["fold_preds"] = np.column_stack(
+                [m.predict(rows.features) for m in self.oos_regressor_.models_]
+            )
+            return parts
+        parts["rows"] = rows
+        difficulty = None  # shared by the scale and the difficulty bins
+        if (self.normalize and not self._asymmetric_) or self.mondrian == "difficulty":
+            difficulty = np.asarray(self.residual_predictor_.predict(X_inner, ids=ids))
+        parts["bins"] = None
         if self.mondrian is not None:
-            row_bins = self._assign_bins(self._mondrian_variable(X, ids))
-
-        if alpha is None or alpha == self.alpha:
-            margins = self._get_margins(rows, row_bins=row_bins)
-        else:
-            margins = self._margins_for_alpha(rows, alpha, row_bins=row_bins)
-
-        # Scale margins by predicted difficulty if normalized
+            by_difficulty = self.mondrian == "difficulty"
+            values = difficulty if by_difficulty else self._mondrian_variable(X, ids)
+            parts["bins"] = self._assign_bins(np.asarray(values))
         if self.normalize:
             if self._asymmetric_:
-                sigma_upper = np.maximum(
-                    self.residual_predictor_upper_.predict(X_inner, ids=ids), 1e-6
-                )
-                sigma_lower = np.maximum(
-                    self.residual_predictor_lower_.predict(X_inner, ids=ids), 1e-6
-                )
-                return np.column_stack(
-                    [
-                        point_preds - margins * sigma_lower,
-                        point_preds + margins * sigma_upper,
-                    ]
+                parts["scale"] = tuple(
+                    np.maximum(predictor.predict(X_inner, ids=ids), 1e-6)
+                    for predictor in (
+                        self.residual_predictor_lower_,
+                        self.residual_predictor_upper_,
+                    )
                 )
             else:
-                sigma = np.maximum(self.residual_predictor_.predict(X_inner, ids=ids), 1e-6)
-                margins = margins * sigma
+                assert difficulty is not None  # predicted above
+                scale = np.maximum(difficulty, 1e-6)
+                parts["scale"] = (scale, scale)
+        return parts
 
-        return np.column_stack([point_preds - margins, point_preds + margins])
+    def _interval_from_parts(self, parts: dict[str, Any], alpha: float | None) -> np.ndarray:
+        """Intervals at ``alpha`` (None: the fitted one) from ``_interval_parts``."""
+        if self.interval_method == "cv_plus":
+            return self._cv_plus_interval(
+                parts["fold_preds"], self.alpha if alpha is None else alpha
+            )
+        if alpha is None or alpha == self.alpha:
+            margins = self._get_margins(parts["rows"], row_bins=parts["bins"])
+        else:
+            margins = self._margins_for_alpha(parts["rows"], alpha, row_bins=parts["bins"])
+        # Margins are scaled by the predicted difficulty if normalized
+        lower_scale, upper_scale = parts.get("scale", (1.0, 1.0))
+        point = parts["point"]
+        return np.column_stack([point - margins * lower_scale, point + margins * upper_scale])
 
     def _get_margins(self, rows: Rows, row_bins: np.ndarray | None = None) -> np.ndarray:
         """Get the interval half-width for each sample.
@@ -950,12 +1015,10 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         Unknown categories (bin -1) use the global quantile; unseen IDs use
         the per-bin general quantile.
         """
-        folds = route_rows(self.oos_regressor_, rows)
-        # The last row of the table holds the general quantiles (fold -1)
+        # Last row: general table (unseen IDs); last column: global quantile
         table = np.vstack([*quantile_table, general_table])
-        if table.shape[1] == 0:
-            return np.full(len(rows.ids), global_q)
-        return np.where(row_bins < 0, global_q, table[folds, row_bins])
+        table = np.column_stack([table, np.full(len(table), global_q)])
+        return table[route_rows(self.oos_regressor_, rows), row_bins]
 
     def _margins_for_alpha(
         self, rows: Rows, alpha: float, row_bins: np.ndarray | None = None
@@ -1028,7 +1091,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         folds = route_rows(self.oos_regressor_, rows)
         return np.append(quantiles, general_q)[folds]
 
-    def _predict_interval_cv_plus(self, X: Any, ids: Any | None, alpha: float) -> np.ndarray:
+    def _cv_plus_interval(self, fold_preds: np.ndarray, alpha: float) -> np.ndarray:
         """CV+ intervals (Barber et al. 2019).
 
         Endpoints are order statistics of ``{yhat_k(i)(x) - R_i}`` and
@@ -1037,17 +1100,12 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         Every prediction row is treated as new (no ID routing).
 
         Args:
-            X: Input data.
-            ids: Explicit ID array (used only for feature extraction).
+            fold_preds: Predictions of every fold model, shape ``(m, n_folds)``.
             alpha: Miscoverage rate in (0, 1).
 
         Returns:
             Array of shape ``(n_samples, 2)`` with columns [lower, upper].
         """
-        X_features = predict_rows(self.oos_regressor_, X, ids, check=False).features
-        fold_preds = np.column_stack(
-            [m.predict(X_features) for m in self.oos_regressor_.models_]
-        )  # (m, K)
         scores = self.raw_abs_residuals_
         k_i = self._score_fold_indices_
         n = len(scores)
@@ -1056,6 +1114,18 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         lo_k, hi_k = conformal_ranks(n, alpha)
         lo_idx = min(max(lo_k - 1, 0), n - 1)
         hi_idx = min(max(hi_k - 1, 0), n - 1)
+
+        n_folds = fold_preds.shape[1]
+        if n_folds <= _MAX_CV_PLUS_LISTS and n > 200:
+            sorted_scores = [np.sort(scores[k_i == k]) for k in range(n_folds)]
+            # k-th smallest of yhat - R is minus the k-th largest of R - yhat
+            lower = -_shifted_order_stat(-fold_preds, sorted_scores, n - 1 - lo_idx)
+            upper = _shifted_order_stat(fold_preds, sorted_scores, hi_idx)
+            if lo_k < 1:
+                lower[:] = -np.inf
+            if hi_k > n:
+                upper[:] = np.inf
+            return np.column_stack([lower, upper])
 
         m = fold_preds.shape[0]
         # Chunk rows so the (rows x n) work matrices stay bounded in memory

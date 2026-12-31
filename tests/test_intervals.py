@@ -880,6 +880,44 @@ class TestCVPlusReference:
         upper = np.sort(yhat + scores, axis=1)[:, min(hi_k, n) - 1]
         return np.column_stack([lower, upper])
 
+    @pytest.mark.parametrize("decimals", [0, 1, 6])
+    @pytest.mark.parametrize("cv", [2, 5, 60])
+    @pytest.mark.parametrize("alpha", [0.001, 0.05, 0.5, 0.97])
+    def test_search_over_sorted_residuals(self, alpha, cv, decimals):
+        """Larger sets use a rank search (up to 50 folds); it must be exact."""
+        rng = np.random.RandomState(cv)
+        X = pd.DataFrame({"id": np.arange(700), "f0": rng.randn(700)})
+        y = np.round(2 * X["f0"].to_numpy() + rng.randn(700) ** 3, decimals)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            model = OOSConformalRegressor(
+                LinearRegression(), cv=cv, random_state=0, interval_method="cv_plus"
+            ).fit(X, y)
+        new = X.assign(id=X["id"] + 10_000)
+        expected = self._reference(model, new, alpha)
+        if alpha == 0.001:
+            expected[:, 0], expected[:, 1] = -np.inf, np.inf
+        np.testing.assert_allclose(
+            model.predict_interval(new, alpha=alpha), expected, rtol=1e-12, atol=1e-12
+        )
+
+    def test_coverage_curve_equals_single_calls(self):
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame({"id": np.arange(300), "f0": rng.randn(300)})
+        y = X["f0"].to_numpy() + rng.randn(300)
+        for kwargs in (
+            {},
+            {"interval_method": "cv_plus"},
+            {"normalize": True},
+            {"normalize": True, "symmetric": False},
+            {"mondrian": "difficulty", "mondrian_bins": 2},
+            {"conformal_cv": 2},
+        ):
+            model = OOSConformalRegressor(LinearRegression(), random_state=0, **kwargs).fit(X, y)
+            curve = model.coverage_curve(X, y, alphas=[0.1, 0.4])
+            for alpha, width in zip([0.1, 0.4], curve["mean_width"], strict=True):
+                assert width == model.interval_width(X, alpha=alpha).mean()
+
     @pytest.mark.parametrize("alpha", [0.05, 0.1, 0.3])
     def test_matches_reference(self, alpha):
         from sklearn.tree import DecisionTreeRegressor

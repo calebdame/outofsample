@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from sklearn.isotonic import IsotonicRegression
 
-from outofsample._calibration import venn_abers_interval
+from outofsample._venn_abers import venn_abers_interval, venn_abers_table
 
 
 def _reference_interval(cal_scores, cal_labels, p):
@@ -36,6 +36,18 @@ def _assert_matches(cal_scores, cal_labels, p):
     ref = _reference_interval(cal_scores, cal_labels, p)
     np.testing.assert_allclose(fast[0], ref[0], rtol=0, atol=1e-12)
     np.testing.assert_allclose(fast[1], ref[1], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_large_sets_match_a_refit_at_the_steps(seed):
+    """The table keeps few of the scores, and is exact between them too."""
+    rng = np.random.RandomState(200 + seed)
+    scores, labels = _sorted(rng.rand(3000), rng.rand(3000) < 0.4)
+    table = venn_abers_table(scores, labels)
+    assert len(table["xs"]) < 1000
+    kept = table["xs"][rng.randint(0, len(table["xs"]), 20)]
+    p = np.concatenate([kept, kept + 1e-9, kept - 1e-9, rng.rand(20)])
+    _assert_matches(scores, labels, p)
 
 
 def _test_scores(rng, cal_scores):
