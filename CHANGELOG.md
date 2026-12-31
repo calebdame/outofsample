@@ -22,6 +22,7 @@
 - IDs that cannot identify a row are refused under `strict=True` (a warning with `strict=False`), at `fit` and at prediction time: missing IDs (NaN, NaT, None), and float IDs from 2^53 on, which no longer equal the integers they came from. `bytes` and `str` IDs, and time-zone-aware and naive datetimes, are no longer treated as the same type
 - `id_to_fold_` and `group_to_fold_` hold `datetime.datetime` keys for every kind of date or datetime ID (UTC when time-zone-aware)
 - With `id_col=None` the index of a DataFrame is the ID when it is unique; otherwise, and for arrays, the row position is. Positions were always used before, so a reordered or filtered frame silently got in-sample predictions. When positions cannot identify the rows (`predict` gets another number of rows than `fit`, or the model was fitted with explicit `ids` or on index labels), prediction raises under `strict=True` and warns otherwise
+- New rows of a known group are scored by the fold model (calibrator, margin, stacking path, bags) that held the group out, in every wrapper, when `X` has the `group_col`. They went to the general model, which was trained on their group (accuracy 1.0 on noise with near-identical rows per group). `routing_report` and `last_routing_` count them as `n_seen`. Prediction groups of another type than the training groups raise under `strict=True`
 
 ## 1.1.0 (2026-12-04)
 

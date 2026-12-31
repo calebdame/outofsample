@@ -56,6 +56,7 @@ _CALIBRATED_ATTRS = (
     "_fold_cal_data_",
     "_oos_to_cal_",
     "_id_to_subfold_",
+    "_group_to_subfold_",
     "best_calibration_method_",
 )
 _CONFORMAL_ATTRS = (
@@ -67,6 +68,7 @@ _CONFORMAL_ATTRS = (
     "_asymmetric_",
     "_fold_quantile_data_",
     "_id_to_subfold_",
+    "_group_to_subfold_",
     "_oos_to_subfold_",
     "_subfold_train_pos_",
     "_hybrid_train_pos_",
@@ -95,6 +97,7 @@ _PU_ATTRS = (
     "_pos_corrected_scores_",
     "_id_kind_",
     "_id_source_",
+    "_bag_group_to_row_",
 )
 _CQR_ATTRS = (
     "n_features_in_",

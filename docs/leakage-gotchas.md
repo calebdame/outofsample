@@ -56,7 +56,10 @@ learning the pattern.
 **With outofsample:** duplicate values in `id_col` are detected and kept in the
 same fold (`GroupKFold`), and `group_col` keeps any coarser grouping together
 (`StratifiedGroupKFold` for classifiers). Under `strict=True`, a custom splitter
-that splits duplicate IDs across folds raises instead of silently leaking.
+that splits duplicate IDs or groups across folds raises instead of silently
+leaking. When `X` has the group column at predict time, new rows of a known
+group go to the fold model that held the group out, not to the general model,
+which was trained on the group.
 
 ### 3. Scoring training rows with a model fitted on them
 

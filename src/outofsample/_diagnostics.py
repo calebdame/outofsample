@@ -17,7 +17,6 @@ from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._prediction import routing_stats
-from ._routing import route_ids
 from ._rows import check_ids, predict_rows, route_rows
 from ._validation import extract_ids_and_features, validate_target
 
@@ -200,7 +199,8 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     """Report how prediction rows would be routed, without predicting.
 
     Rows whose ID was seen during training are scored by the fold model
-    that held them out (out-of-sample); rows with unseen IDs are scored by
+    that held them out (out-of-sample), and so are new rows of a known group
+    when ``X`` has the ``group_col``; other rows with unseen IDs are scored by
     the general model. A high ``share_general`` on data you expected to
     overlap with the training set usually means an ID mismatch (e.g. IDs
     re-keyed or re-typed upstream); on genuinely new data it is expected.
@@ -237,10 +237,9 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     rows = predict_rows(source, X, ids)
     if source is not owner:
         check_ids(owner, rows.ids)
-    if n_folds is None:  # row numbers of the out-of-bag matrix, not folds
-        folds = np.minimum(route_ids(owner._bag_id_to_row_, rows.ids), 0)
-    else:
-        folds = route_rows(owner, rows)
+    # Bagging has row numbers of the out-of-bag matrix, not folds
+    bagging = n_folds is None
+    folds = np.minimum(owner._bag_rows(rows), 0) if bagging else route_rows(owner, rows)
     return routing_stats(folds, n_folds)
 
 

@@ -40,7 +40,7 @@ from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
 from ._prediction import routing_stats
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
-from ._rows import fit_rows, predict_rows
+from ._rows import Rows, fit_rows, look_up, predict_rows, with_group_column
 from ._validation import (
     reset_fitted_state,
     string_feature_names,
@@ -736,9 +736,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             c_est = self.c_estimator if self.c_estimator != "auto" else "e1"
             c_w = _estimate_c(g[labels == 1], c_est, self.c_quantile)
 
-        X_features, id_array, groups = fit_rows(self, X, ids)
-        if groups is not None:  # stage 2 keeps groups together too
-            X_features = X_features.assign(**{str(self.group_col): groups})
+        rows = fit_rows(self, X, ids)
+        X_features, id_array, _groups = rows
+        # Stage 2 keeps groups together too
+        X_features = with_group_column(self, X_features, rows)
         pos = labels == 1
         unl = ~pos
         g_u = g[unl]
@@ -814,7 +815,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         ids: Any | None,
         rng: np.random.RandomState,
     ) -> dict[str, Any]:
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        fitted = fit_rows(self, X, ids)
+        X_features, id_array, groups = fitted
 
         # Bags sample units (IDs, or groups with group_col), never single rows
         # of a unit, and a bag has seen a unit as soon as it trains on one row
@@ -839,12 +841,21 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         unit_oob = np.column_stack([(pos < 0) & (unl < 0) for pos, unl in bags])
         self._bag_oob_ = unit_oob[units[list(id_rows.values())]]
         self._bag_id_to_row_ = {key: i for i, key in enumerate(id_rows)}
+        self._bag_group_to_row_ = None
+        if groups is not None:
+            # All rows of a group are out-of-bag together, so any of them will do
+            row_numbers = route_ids(self._bag_id_to_row_, id_array).tolist()
+            self._bag_group_to_row_ = dict(zip(id_keys(groups), row_numbers, strict=True))
         self.n_features_in_ = X_features.shape[1]
         feature_names = string_feature_names(X_features)
         if feature_names is not None:
             self.feature_names_in_ = feature_names
 
-        return self._bag_scores(X_features, id_array)
+        return self._bag_scores(X_features, self._bag_rows(fitted))
+
+    def _bag_rows(self, rows: Rows) -> np.ndarray:
+        """Row of the out-of-bag matrix for each row, ``-1`` for unseen IDs and groups."""
+        return look_up(rows, self._bag_id_to_row_, getattr(self, "_bag_group_to_row_", None))
 
     def _draw_bags(
         self, units: np.ndarray, labels: np.ndarray, rng: np.random.RandomState
@@ -907,7 +918,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             warnings.warn(message, UserWarning, stacklevel=4)
         return bags
 
-    def _bag_scores(self, X_features: pd.DataFrame, id_array: np.ndarray) -> dict[str, Any]:
+    def _bag_scores(self, X_features: pd.DataFrame, bag_rows: np.ndarray) -> dict[str, Any]:
         """Aggregate per-bag scores using each row's out-of-bag models.
 
         Known IDs use only the bags that did not train on them; unseen IDs
@@ -919,9 +930,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         )  # (m, n_bags)
 
         use = np.ones_like(all_scores, dtype=bool)
-        rows = route_ids(self._bag_id_to_row_, id_array)
-        seen = rows >= 0
-        use[seen] = self._bag_oob_[rows[seen]]
+        seen = bag_rows >= 0
+        use[seen] = self._bag_oob_[bag_rows[seen]]
         use[~use.any(axis=1)] = True  # in every bag (strict=False only)
 
         masked = np.where(use, all_scores, np.nan)
@@ -936,13 +946,14 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             scores = self.pu_estimator_.predict_proba(X, ids=ids)[:, 1]
             return {"scores": scores, "ci": None}
         if self.method == "weighted":
-            X_features, id_array, _groups = predict_rows(self, X, ids)
-            corrected = self.pu_estimator_.predict_proba(X_features, ids=id_array)[:, 1]
+            rows = predict_rows(self, X, ids)
+            X_features = with_group_column(self, rows.features, rows)
+            corrected = self.pu_estimator_.predict_proba(X_features, ids=rows.ids)[:, 1]
             return {"scores": corrected, "ci": None, "corrected": corrected}
-        X_features, id_array, _groups = predict_rows(self, X, ids)
-        rows = route_ids(self._bag_id_to_row_, id_array)
-        self._bag_last_routing_ = routing_stats(np.where(rows >= 0, 0, -1), None)
-        return self._bag_scores(X_features, id_array)
+        rows = predict_rows(self, X, ids)
+        bag_rows = self._bag_rows(rows)
+        self._bag_last_routing_ = routing_stats(np.where(bag_rows >= 0, 0, -1), None)
+        return self._bag_scores(rows.features, bag_rows)
 
     # ------------------------------------------------------------------
     # Bootstrap CIs

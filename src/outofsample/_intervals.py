@@ -20,13 +20,11 @@ from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
 from ._routing import (
-    id_keys,
     migrate_fitted_state,
-    route_subfolds,
     subfold_splits,
     unit_codes,
 )
-from ._rows import Rows, predict_rows, route_rows
+from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
 from ._validation import (
     extract_ids_and_features,
     reset_fitted_state,
@@ -417,8 +415,10 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             self._fit_hybrid_quantiles(abs_residuals, fold_indices, n_folds)
         elif isinstance(self.conformal_cv, int):
             rows = predict_rows(self.oos_regressor_, X, ids, check=False)
-            oos_units = unit_codes(rows.ids, rows.groups)[all_oos_indices]
-            self._fit_cv_quantiles(abs_residuals, fold_indices, n_folds, oos_units)
+            oos_groups = None if rows.groups is None else rows.groups[all_oos_indices]
+            self._fit_cv_quantiles(
+                abs_residuals, fold_indices, n_folds, rows.ids[all_oos_indices], oos_groups
+            )
         else:
             raise ValueError(f"Invalid conformal_cv: {self.conformal_cv!r}")
 
@@ -543,7 +543,8 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         abs_residuals: np.ndarray,
         fold_indices: np.ndarray,
         n_folds: int,
-        oos_units: np.ndarray,
+        oos_ids: np.ndarray,
+        oos_groups: np.ndarray | None,
     ) -> None:
         """CV sub-fold quantiles within each fold.
 
@@ -551,11 +552,13 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             abs_residuals: Absolute OOS residuals.
             fold_indices: Fold assignment per residual.
             n_folds: Number of folds.
-            oos_units: Unit (linked IDs and groups) of each residual.
+            oos_ids: ID of each residual.
+            oos_groups: Group of each residual, or None.
         """
         cv_cal = self.conformal_cv
         assert isinstance(cv_cal, int)  # guaranteed by the fit() dispatch
         rng = np.random.RandomState(self.random_state)
+        oos_units = unit_codes(oos_ids, oos_groups)
 
         self._fold_quantile_data_: list[list[tuple[float, np.ndarray]]] = []
         self._oos_to_subfold_: dict[int, tuple[int, int]] = {}
@@ -595,11 +598,9 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             self._fold_quantile_data_.append(sub_data)
             self._subfold_train_pos_.append(fold_train_pos)
 
-        # Build ID → (fold, subfold) mapping
-        oos_ids = id_keys(self.oos_regressor_.get_oos_predictions()["ids"])
-        self._id_to_subfold_: dict[Any, tuple[int, int]] = {}
-        for pos, (fold_i, sub_j) in self._oos_to_subfold_.items():
-            self._id_to_subfold_[oos_ids[pos]] = (fold_i, sub_j)
+        # ID and group to (fold, sub_fold) maps for predict-time routing
+        sub_folds = [self._oos_to_subfold_[pos] for pos in range(len(abs_residuals))]
+        self._id_to_subfold_, self._group_to_subfold_ = subfold_maps(oos_ids, oos_groups, sub_folds)
 
         self._conformal_mode_ = "cv_calibrate"
 
@@ -897,7 +898,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             margins = np.append(self.quantiles_, self.general_quantile_)[folds]
         elif self._conformal_mode_ == "cv_calibrate":
             margins = np.full(len(rows.ids), self.general_quantile_)
-            folds, subs = route_subfolds(self._id_to_subfold_, rows.ids)
+            folds, subs = route_subfolds(self, rows)
             for i in np.flatnonzero(folds >= 0):
                 margins[i] = self._fold_quantile_data_[folds[i]][subs[i]][0]
         else:
@@ -984,7 +985,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             # cv_calibrate mode: quantile per (fold, sub-fold)
             margins = np.full(len(rows.ids), general_q)
             quantile_cache: dict[tuple[int, int], float] = {}
-            folds, subs = route_subfolds(self._id_to_subfold_, rows.ids)
+            folds, subs = route_subfolds(self, rows)
             for i in np.flatnonzero(folds >= 0):
                 key = (int(folds[i]), int(subs[i]))
                 if key not in quantile_cache:

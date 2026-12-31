@@ -28,13 +28,11 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
 from ._routing import (
-    id_keys,
     migrate_fitted_state,
-    route_subfolds,
     subfold_splits,
     unit_codes,
 )
-from ._rows import Rows, predict_rows, route_rows
+from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
 from ._validation import (
     reset_fitted_state,
     validate_target,
@@ -244,14 +242,14 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         n_folds = len(self.oos_classifier_.models_)
         is_binary = len(self.classes_) == 2
 
-        def oos_units() -> np.ndarray:
-            rows = predict_rows(self.oos_classifier_, X, ids, check=False)
-            return unit_codes(rows.ids, rows.groups)[all_oos_indices]
+        rows = predict_rows(self.oos_classifier_, X, ids, check=False)
+        oos_ids = rows.ids[all_oos_indices]
+        oos_groups = None if rows.groups is None else rows.groups[all_oos_indices]
 
         # 3. Dispatch to calibration strategy
         if isinstance(self.calibration_cv, int):
             self._fit_cv_calibrate(
-                oos_probs, oos_y, oos_fold_indices, n_folds, is_binary, oos_units()
+                oos_probs, oos_y, oos_fold_indices, n_folds, is_binary, oos_ids, oos_groups
             )
         elif self.calibration_cv == "cross":
             self._fit_cross_calibrate(oos_probs, oos_y, oos_fold_indices, n_folds, is_binary)
@@ -263,7 +261,8 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
                 oos_fold_indices,
                 n_folds,
                 is_binary,
-                oos_units(),
+                oos_ids,
+                oos_groups,
                 cv_cal=self.hybrid_cv_cal,
             )
             self._calibration_mode_ = "hybrid"
@@ -328,7 +327,8 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         oos_fold_indices: np.ndarray,
         n_folds: int,
         is_binary: bool,
-        oos_units: np.ndarray,
+        oos_ids: np.ndarray,
+        oos_groups: np.ndarray | None,
         cv_cal: int | None = None,
     ) -> None:
         """CV-calibrate: sub-fold calibration within each OOS fold.
@@ -344,7 +344,8 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
             oos_fold_indices: Fold index for each OOS prediction.
             n_folds: Number of folds.
             is_binary: Whether this is binary classification.
-            oos_units: Unit (linked IDs and groups) of each OOS prediction.
+            oos_ids: ID of each OOS prediction.
+            oos_groups: Group of each OOS prediction, or None.
             cv_cal: Number of sub-folds. If None, uses ``self.calibration_cv``.
         """
         if cv_cal is None:
@@ -359,6 +360,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         self._oos_to_cal_: np.ndarray = np.empty(len(oos_probs), dtype=int)
 
         rng = np.random.RandomState(self.random_state)
+        oos_units = unit_codes(oos_ids, oos_groups)
 
         for fold_i in range(n_folds):
             fold_mask = oos_fold_indices == fold_i
@@ -393,16 +395,12 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
 
         self._calibration_mode_ = "cv_calibrate"
 
-        # Build ID-to-(fold, sub_fold) mapping for predict-time routing
-        oos_ids = id_keys(self.oos_classifier_.get_oos_predictions()["ids"])
-        self._id_to_subfold_: dict[Any, tuple[int, int]] = {}
-        for fold_i in range(n_folds):
-            fold_mask = oos_fold_indices == fold_i
-            fold_positions = np.where(fold_mask)[0]
-            for pos in fold_positions:
-                id_val = oos_ids[pos]
-                sub_j = int(self._oos_to_cal_[pos])
-                self._id_to_subfold_[id_val] = (fold_i, sub_j)
+        # ID and group to (fold, sub_fold) maps for predict-time routing
+        self._id_to_subfold_, self._group_to_subfold_ = subfold_maps(
+            oos_ids,
+            oos_groups,
+            list(zip(oos_fold_indices.tolist(), self._oos_to_cal_.tolist(), strict=True)),
+        )
 
     # ------------------------------------------------------------------
     # Predict
@@ -484,7 +482,7 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         calibrated = np.empty_like(raw_probs)
 
         # Build (fold, subfold) arrays for vectorized routing
-        fold_arr, sub_arr = route_subfolds(self._id_to_subfold_, rows.ids)
+        fold_arr, sub_arr = route_subfolds(self, rows)
 
         # Apply calibrators per (fold, subfold) group
         for fold_i, sub_fold_cals in enumerate(self._fold_cal_data_):
