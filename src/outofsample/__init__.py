@@ -16,6 +16,7 @@ from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
 from ._removed import FUNCTIONS as _REMOVED_FUNCTIONS
 from ._repeated import OOSRepeated
+from ._report import ModelReport, model_report
 from ._search import OOSSearch
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
 from ._suspicious import suspicious_rows
@@ -26,6 +27,7 @@ from ._transformer import OOSTransformer
 __all__ = [
     "LeakFinding",
     "LeakReport",
+    "ModelReport",
     "OOSCalibratedClassifier",
     "OOSClassifier",
     "OOSConformalClassifier",
@@ -47,6 +49,7 @@ __all__ = [
     "get_untrusted_types",
     "leak_check",
     "load_model",
+    "model_report",
     "predict_oos",
     "routing_report",
     "save_model",
