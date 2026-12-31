@@ -296,6 +296,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 raise ValueError("mondrian requires conformal_cv='cross'")
             if self.interval_method == "cv_plus":
                 raise ValueError("mondrian cannot be combined with interval_method='cv_plus'")
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)
         cv_param = self.cv
         if isinstance(cv_param, str) and cv_param == "loo":
@@ -334,7 +335,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             group_col=self.group_col,
             strict=self.strict,
         )
-        self.oos_regressor_.fit(X_inner, y, ids=ids, **fit_params)
+        self.oos_regressor_.fit(X_inner, y_arr, ids=ids, **fit_params)
 
         # Copy sklearn attributes
         self.n_features_in_ = self.oos_regressor_.n_features_in_
@@ -343,7 +344,6 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
 
         # 2. Get OOS predictions and compute residuals
         oos_data = self.oos_regressor_.get_oos_predictions()
-        y_arr = validate_target(y)
         all_oos_indices = np.concatenate(self.oos_regressor_.oos_index_)
         y_true_oos = y_arr[all_oos_indices]
         y_pred_oos = oos_data["predictions"]
@@ -1067,7 +1067,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         """
         check_is_fitted(self)
         intervals = self.predict_interval(X, ids=ids, alpha=alpha)
-        y_arr = validate_target(y)
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         in_interval = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
         return float(np.mean(in_interval))
 

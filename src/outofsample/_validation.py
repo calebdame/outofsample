@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.exceptions import DataConversionWarning
 
 from ._routing import as_id_array
 
@@ -167,20 +168,41 @@ def slice_fit_params(
     return sliced
 
 
-def validate_target(y: Any) -> np.ndarray:
+def validate_target(y: Any, *, single_output_for: str | None = None) -> np.ndarray:
     """Convert a target to a numpy array.
 
-    Preserves 2D shape for multi-output targets.
+    A single column (shape ``(n, 1)``, e.g. ``df[["y"]]``) is flattened with
+    a ``DataConversionWarning``, as scikit-learn does. Left as it is, it would
+    broadcast against 1-D predictions to an ``(n, n)`` matrix. Targets with
+    several columns keep their 2-D shape.
 
     Args:
         y: Target values. Accepts pandas Series/DataFrame, numpy array, or list.
+        single_output_for: Name of a wrapper that supports one target only.
 
     Returns:
         A numpy array of target values (1D or 2D for multi-output).
+
+    Raises:
+        ValueError: If ``single_output_for`` is given and ``y`` has several
+            columns.
     """
-    if isinstance(y, (pd.Series, pd.DataFrame)):
-        return y.to_numpy()
-    return np.asarray(y)
+    y_arr = y.to_numpy() if isinstance(y, (pd.Series, pd.DataFrame)) else np.asarray(y)
+    if y_arr.ndim == 2 and y_arr.shape[1] == 1:
+        warnings.warn(
+            "A column-vector y was passed when a 1d array was expected. It is flattened "
+            "to shape (n_samples,); pass a 1d array, for example y.ravel(), to silence "
+            "this warning.",
+            DataConversionWarning,
+            stacklevel=3,
+        )
+        y_arr = y_arr.ravel()
+    if single_output_for is not None and y_arr.ndim != 1:
+        raise ValueError(
+            f"{single_output_for} supports single-output targets only, got y of shape "
+            f"{y_arr.shape}. Fit one wrapper per target column."
+        )
+    return y_arr
 
 
 def reset_fitted_state(estimator: Any) -> None:

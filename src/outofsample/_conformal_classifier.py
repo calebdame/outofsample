@@ -237,6 +237,7 @@ class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator)
             self
         """
         self._validate_params()
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         reset_fitted_state(self)
         self.oos_classifier_ = OOSClassifier(
             estimator=self.estimator,
@@ -249,15 +250,12 @@ class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator)
             group_col=self.group_col,
             strict=self.strict,
         )
-        self.oos_classifier_.fit(X, y, ids=ids, **fit_params)
+        self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
         if not hasattr(self.oos_classifier_.general_model_, "predict_proba"):
             raise ValueError(
                 f"{type(self.estimator).__name__} does not implement predict_proba, "
                 "which conformal prediction sets require"
             )
-        y_arr = validate_target(y)
-        if y_arr.ndim != 1:
-            raise ValueError("OOSConformalClassifier supports single-output targets only")
 
         self.classes_ = self.oos_classifier_.classes_
         self.n_features_in_ = self.oos_classifier_.n_features_in_
@@ -395,7 +393,7 @@ class OOSConformalClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator)
             Empirical coverage in [0, 1].
         """
         sets = self.predict_set(X, ids=ids, alpha=alpha)
-        y_arr = validate_target(y)
+        y_arr = validate_target(y, single_output_for=type(self).__name__)
         idx = np.searchsorted(self.classes_, y_arr)
         known = (idx < len(self.classes_)) & (
             self.classes_[np.minimum(idx, len(self.classes_) - 1)] == y_arr

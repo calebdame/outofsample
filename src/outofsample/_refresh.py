@@ -34,6 +34,7 @@ from ._validation import (
     extract_ids_and_features,
     slice_fit_params,
     training_id_kind,
+    validate_target,
 )
 
 _MIX = np.uint64(0x9E3779B97F4A7C15)
@@ -270,7 +271,7 @@ def refresh_impl(
     X_features, id_array, _ = extract_ids_and_features(X, est.id_col, ids=ids)
     X_features, groups = _split_group_col(est, X, X_features)
     supervised = y is not None
-    y_arr = np.asarray(y.to_numpy() if hasattr(y, "to_numpy") else y) if supervised else None
+    y_arr = validate_target(y) if supervised else None
     n = len(X_features)
     if y_arr is not None and len(y_arr) != n:
         raise ValueError(f"X and y must have the same length, got {n} and {len(y_arr)}")
