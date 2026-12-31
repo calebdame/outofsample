@@ -16,15 +16,13 @@ from sklearn.base import MetaEstimatorMixin, TransformerMixin, clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import _OOSBase
-from ._prediction import dispatch_predict
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import id_keys
+from ._rows import fit_rows
 from ._validation import (
-    extract_ids_and_features,
     reset_fitted_state,
     slice_fit_params,
     string_feature_names,
-    training_id_kind,
     validate_target,
 )
 
@@ -125,7 +123,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             self
         """
         reset_fitted_state(self)
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        X_features, id_array, groups = fit_rows(self, X, ids)
 
         # y is optional for unsupervised transformers
         y_arr = validate_target(y) if y is not None else np.zeros(len(X_features))
@@ -134,18 +132,6 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
-
-        # Extract group column if specified
-        groups = None
-        if self.group_col is not None:
-            if isinstance(X_features, pd.DataFrame) and self.group_col in X_features.columns:
-                groups = X_features[self.group_col].to_numpy()
-                X_features = X_features.drop(columns=[self.group_col])
-            elif isinstance(X, pd.DataFrame) and self.group_col in X.columns:
-                groups = X[self.group_col].to_numpy()
-            else:
-                raise ValueError(f"group_col '{self.group_col}' not found in X.")
 
         # Store metadata
         self.n_features_in_ = X_features.shape[1]
@@ -258,21 +244,7 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         Returns:
             Transformed feature matrix.
         """
-        check_is_fitted(self)
-        # Drops group_col too, mirroring fit()
-        X_features, id_array = self._extract_predict_features(X, ids)
-        routing: dict[str, Any] = {}
-        result = dispatch_predict(
-            self.models_,
-            self.general_model_,
-            X_features,
-            self.id_to_fold_,
-            id_array,
-            "transform",
-            routing=routing,
-        )
-        self.last_routing_ = routing
-        return result
+        return self._dispatch(X, ids, "transform")
 
     def refresh(
         self,

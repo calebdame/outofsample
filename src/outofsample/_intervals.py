@@ -22,15 +22,14 @@ from ._estimators import OOSRegressor
 from ._routing import (
     id_keys,
     migrate_fitted_state,
-    route_ids,
     route_subfolds,
     subfold_splits,
     unit_codes,
 )
+from ._rows import Rows, predict_rows, route_rows
 from ._validation import (
     extract_ids_and_features,
     reset_fitted_state,
-    split_columns,
     validate_target,
 )
 
@@ -417,8 +416,8 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         elif self.conformal_cv == "hybrid":
             self._fit_hybrid_quantiles(abs_residuals, fold_indices, n_folds)
         elif isinstance(self.conformal_cv, int):
-            _features, id_array, groups = split_columns(X, self.id_col, self.group_col, ids=ids)
-            oos_units = unit_codes(id_array, groups)[all_oos_indices]
+            rows = predict_rows(self.oos_regressor_, X, ids, check=False)
+            oos_units = unit_codes(rows.ids, rows.groups)[all_oos_indices]
             self._fit_cv_quantiles(abs_residuals, fold_indices, n_folds, oos_units)
         else:
             raise ValueError(f"Invalid conformal_cv: {self.conformal_cv!r}")
@@ -626,8 +625,8 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             attr_name: Name of the attribute to store the fitted predictor on self.
         """
         # Build target: absolute residuals mapped back to original row order
-        X_features, _id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        residual_target = np.zeros(len(X_features))
+        n_samples = len(X)
+        residual_target = np.zeros(n_samples)
         residual_target[all_oos_indices] = abs_residuals
 
         # Resolve the residual predictor estimator
@@ -637,7 +636,6 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             from sklearn.ensemble import ExtraTreesRegressor
 
             # Scale depth with dataset size: log2(n) clamped to [4, 12]
-            n_samples = len(X_features)
             depth = min(max(int(np.log2(max(n_samples, 16))), 4), 12)
             norm_est = ExtraTreesRegressor(
                 n_estimators=50, max_depth=depth, random_state=self.random_state
@@ -839,16 +837,16 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         if self.interval_method == "cv_plus":
             return self._predict_interval_cv_plus(X, ids, self.alpha if alpha is None else alpha)
 
-        _X_features, id_array, _ = extract_ids_and_features(X_inner, self.id_col, ids=ids)
+        rows = predict_rows(self.oos_regressor_, X_inner, ids, check=False)
 
         row_bins = None
         if self.mondrian is not None:
             row_bins = self._assign_bins(self._mondrian_variable(X, ids))
 
         if alpha is None or alpha == self.alpha:
-            margins = self._get_margins(id_array, row_bins=row_bins)
+            margins = self._get_margins(rows, row_bins=row_bins)
         else:
-            margins = self._margins_for_alpha(id_array, alpha, row_bins=row_bins)
+            margins = self._margins_for_alpha(rows, alpha, row_bins=row_bins)
 
         # Scale margins by predicted difficulty if normalized
         if self.normalize:
@@ -871,14 +869,14 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
 
         return np.column_stack([point_preds - margins, point_preds + margins])
 
-    def _get_margins(self, id_array: np.ndarray, row_bins: np.ndarray | None = None) -> np.ndarray:
+    def _get_margins(self, rows: Rows, row_bins: np.ndarray | None = None) -> np.ndarray:
         """Get the interval half-width for each sample.
 
         When ``normalize=True``, these are the *normalized* quantiles
         (before scaling by difficulty). The caller multiplies by sigma.
 
         Args:
-            id_array: Sample IDs.
+            rows: The prediction rows.
             row_bins: Mondrian bin per sample (-1 = unknown category), or
                 None when Mondrian is not fitted.
 
@@ -887,29 +885,29 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         """
         if row_bins is not None:
             return self._mondrian_margins(
-                id_array,
+                rows,
                 row_bins,
                 self.mondrian_quantiles_,
                 self.mondrian_general_quantiles_,
                 self.general_quantile_,
             )
         if self._conformal_mode_ in ("cross", "hybrid"):
-            folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+            folds = route_rows(self.oos_regressor_, rows)
             # The last entry of the table is the general quantile (fold -1)
             margins = np.append(self.quantiles_, self.general_quantile_)[folds]
         elif self._conformal_mode_ == "cv_calibrate":
-            margins = np.full(len(id_array), self.general_quantile_)
-            folds, subs = route_subfolds(self._id_to_subfold_, id_array)
+            margins = np.full(len(rows.ids), self.general_quantile_)
+            folds, subs = route_subfolds(self._id_to_subfold_, rows.ids)
             for i in np.flatnonzero(folds >= 0):
                 margins[i] = self._fold_quantile_data_[folds[i]][subs[i]][0]
         else:
-            margins = np.full(len(id_array), self.general_quantile_)
+            margins = np.full(len(rows.ids), self.general_quantile_)
 
         return margins
 
     def _mondrian_margins(
         self,
-        id_array: np.ndarray,
+        rows: Rows,
         row_bins: np.ndarray,
         quantile_table: list[np.ndarray],
         general_table: np.ndarray,
@@ -920,15 +918,15 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         Unknown categories (bin -1) use the global quantile; unseen IDs use
         the per-bin general quantile.
         """
-        folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+        folds = route_rows(self.oos_regressor_, rows)
         # The last row of the table holds the general quantiles (fold -1)
         table = np.vstack([*quantile_table, general_table])
         if table.shape[1] == 0:
-            return np.full(len(id_array), global_q)
+            return np.full(len(rows.ids), global_q)
         return np.where(row_bins < 0, global_q, table[folds, row_bins])
 
     def _margins_for_alpha(
-        self, id_array: np.ndarray, alpha: float, row_bins: np.ndarray | None = None
+        self, rows: Rows, alpha: float, row_bins: np.ndarray | None = None
     ) -> np.ndarray:
         """Recompute per-sample margins for an arbitrary alpha.
 
@@ -937,7 +935,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         miscoverage rate is available at predict time without refitting.
 
         Args:
-            id_array: Sample IDs.
+            rows: The prediction rows.
             alpha: Miscoverage rate in (0, 1).
             row_bins: Mondrian bin per sample, or None when Mondrian is not
                 fitted.
@@ -958,7 +956,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 table, general_table = self._mondrian_tables(
                     scores, fold_indices, n_folds, n_bins, alpha
                 )
-            return self._mondrian_margins(id_array, row_bins, table, general_table, general_q)
+            return self._mondrian_margins(rows, row_bins, table, general_table, general_q)
 
         if self._conformal_mode_ == "cross":
             quantiles = [
@@ -984,9 +982,9 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 quantiles.append(float(np.mean(sub_qs)))
         else:
             # cv_calibrate mode: quantile per (fold, sub-fold)
-            margins = np.full(len(id_array), general_q)
+            margins = np.full(len(rows.ids), general_q)
             quantile_cache: dict[tuple[int, int], float] = {}
-            folds, subs = route_subfolds(self._id_to_subfold_, id_array)
+            folds, subs = route_subfolds(self._id_to_subfold_, rows.ids)
             for i in np.flatnonzero(folds >= 0):
                 key = (int(folds[i]), int(subs[i]))
                 if key not in quantile_cache:
@@ -995,7 +993,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 margins[i] = quantile_cache[key]
             return margins
 
-        folds = route_ids(self.oos_regressor_.id_to_fold_, id_array)
+        folds = route_rows(self.oos_regressor_, rows)
         return np.append(quantiles, general_q)[folds]
 
     def _predict_interval_cv_plus(self, X: Any, ids: Any | None, alpha: float) -> np.ndarray:
@@ -1014,7 +1012,7 @@ class OOSConformalRegressor(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         Returns:
             Array of shape ``(n_samples, 2)`` with columns [lower, upper].
         """
-        X_features, _ = self.oos_regressor_._extract_predict_features(X, ids)
+        X_features = predict_rows(self.oos_regressor_, X, ids, check=False).features
         fold_preds = np.column_stack(
             [m.predict(X_features) for m in self.oos_regressor_.models_]
         )  # (m, K)

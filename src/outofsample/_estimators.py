@@ -25,7 +25,7 @@ from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, Str
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
-from ._prediction import align_proba, dispatch_predict
+from ._prediction import align_proba, dispatch_predict, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
 from ._routing import (
     has_duplicate_ids,
@@ -34,14 +34,11 @@ from ._routing import (
     migrate_fitted_state,
     split_units,
 )
+from ._rows import fit_rows, predict_rows, route_rows
 from ._validation import (
-    check_id_kind,
-    extract_ids_and_features,
-    id_kind,
     reset_fitted_state,
     slice_fit_params,
     string_feature_names,
-    training_id_kind,
     validate_target,
 )
 
@@ -231,29 +228,14 @@ class _OOSBase(BaseEstimator):
             self
         """
         reset_fitted_state(self)
-        # Validate and extract IDs
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        # Separate features, IDs and groups
+        X_features, id_array, groups = fit_rows(self, X, ids)
         y_arr = validate_target(y)
 
         if len(X_features) != len(y_arr):
             raise ValueError(
                 f"X and y must have the same length, got {len(X_features)} and {len(y_arr)}"
             )
-        self._id_kind_ = training_id_kind(id_array, strict=self.strict)
-
-        # Extract group column if specified
-        groups = None
-        if self.group_col is not None:
-            if isinstance(X_features, pd.DataFrame) and self.group_col in X_features.columns:
-                groups = X_features[self.group_col].to_numpy()
-                X_features = X_features.drop(columns=[self.group_col])
-            elif isinstance(X, pd.DataFrame) and self.group_col in X.columns:
-                groups = X[self.group_col].to_numpy()
-            else:
-                raise ValueError(
-                    f"group_col '{self.group_col}' not found in X. "
-                    "group_col must be a column name in the input DataFrame."
-                )
 
         # Store feature metadata
         self.n_features_in_ = X_features.shape[1]
@@ -583,67 +565,29 @@ class _OOSBase(BaseEstimator):
         """
         return refresh_impl(self, X, y, ids=ids, strategy=strategy, fit_params=fit_params)
 
-    def _training_id_kind(self) -> str:
-        """``id_kind`` of the training IDs (derived from id_to_fold_ for old artifacts)."""
-        if not hasattr(self, "_id_kind_"):
-            self._id_kind_ = id_kind(list(self.id_to_fold_.keys()))
-        return self._id_kind_
+    def _route(self, X: Any, ids: Any | None = None) -> np.ndarray:
+        """Fold of every row of X; X must have been checked by a prediction call."""
+        return route_rows(self, predict_rows(self, X, ids, check=False))
 
-    def _check_predict_ids(self, id_array: np.ndarray) -> None:
-        """Raise (strict) or warn when prediction IDs cannot match training IDs."""
-        if self.id_to_fold_:
-            check_id_kind(self._training_id_kind(), id_array, strict=getattr(self, "strict", True))
-
-    def _extract_predict_features(self, X: Any, ids: Any | None = None):
-        """Extract features and IDs for prediction, stripping group_col."""
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
-        self._check_predict_ids(id_array)
-        if (
-            self.group_col is not None
-            and isinstance(X_features, pd.DataFrame)
-            and self.group_col in X_features.columns
-        ):
-            X_features = X_features.drop(columns=[self.group_col])
-        return X_features, id_array
-
-    def _predict_impl(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
-        """Shared predict implementation."""
+    def _dispatch(self, X: Any, ids: Any | None, method: str) -> np.ndarray:
+        """Call ``method`` of the model each row is routed to."""
         check_is_fitted(self)
-        X_features, id_array = self._extract_predict_features(X, ids)
-        routing: dict[str, Any] = {}
-        result = dispatch_predict(
-            self.models_,
-            self.general_model_,
-            X_features,
-            self.id_to_fold_,
-            id_array,
-            "predict",
-            routing=routing,
-        )
-        self.last_routing_ = routing
-        return result
-
-    def _predict_proba_impl(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
-        """Shared predict_proba implementation."""
-        check_is_fitted(self)
-        if not hasattr(self.general_model_, "predict_proba"):
+        if not hasattr(self.general_model_, method):
             raise AttributeError(
                 f"The underlying estimator {type(self.estimator).__name__} "
-                "does not implement predict_proba"
+                f"does not implement {method}"
             )
-        X_features, id_array = self._extract_predict_features(X, ids)
-        routing: dict[str, Any] = {}
+        rows = predict_rows(self, X, ids)
+        folds = route_rows(self, rows)
         result = dispatch_predict(
             self.models_,
             self.general_model_,
-            X_features,
-            self.id_to_fold_,
-            id_array,
-            "predict_proba",
+            rows.features,
+            folds,
+            method,
             classes=getattr(self, "classes_", None),
-            routing=routing,
         )
-        self.last_routing_ = routing
+        self.last_routing_ = routing_stats(folds, len(self.models_))
         return result
 
     def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
@@ -710,28 +654,6 @@ class _OOSBase(BaseEstimator):
     # Additional sklearn-compatible methods
     # ------------------------------------------------------------------
 
-    def _decision_function_impl(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
-        """Shared decision_function for SVMs and linear models."""
-        check_is_fitted(self)
-        if not hasattr(self.general_model_, "decision_function"):
-            raise AttributeError(
-                f"The underlying estimator {type(self.estimator).__name__} "
-                "does not implement decision_function"
-            )
-        X_features, id_array = self._extract_predict_features(X, ids)
-        routing: dict[str, Any] = {}
-        result = dispatch_predict(
-            self.models_,
-            self.general_model_,
-            X_features,
-            self.id_to_fold_,
-            id_array,
-            "decision_function",
-            routing=routing,
-        )
-        self.last_routing_ = routing
-        return result
-
     def get_oos_predictions(self) -> dict[str, np.ndarray]:
         """Return the out-of-sample predictions generated during ``fit()``.
 
@@ -776,8 +698,9 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         A scikit-learn-compatible classifier implementing ``fit`` and
         ``predict`` (and optionally ``predict_proba``).
     id_col : str, int, or None, default="id"
-        Column name or index for unique identifiers. ``None`` uses row
-        indices as IDs.
+        Column name or index for unique identifiers. ``None`` uses the
+        index of a DataFrame when it is unique, else row positions (see
+        "ID matching" in the README).
     cv : int or CV splitter, default=5
         Number of folds or a scikit-learn splitter instance.
     random_state : int or None, default=None
@@ -862,7 +785,7 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         -------
         ndarray of shape (n_samples,)
         """
-        return self._predict_impl(X, ids=ids)
+        return self._dispatch(X, ids, "predict")
 
     def predict_proba(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Predict class probabilities using the appropriate fold model.
@@ -878,14 +801,14 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
         -------
         ndarray of shape (n_samples, n_classes)
         """
-        return self._predict_proba_impl(X, ids=ids)
+        return self._dispatch(X, ids, "predict_proba")
 
     def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Compute decision function using the appropriate fold model.
 
         Available for estimators like SVMs and linear classifiers.
         """
-        return self._decision_function_impl(X, ids=ids)
+        return self._dispatch(X, ids, "decision_function")
 
     def score(self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any = None) -> float:
         """Return mean accuracy on the given data using fold-aware predictions."""
@@ -908,8 +831,9 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         A scikit-learn-compatible regressor implementing ``fit`` and
         ``predict``.
     id_col : str, int, or None, default="id"
-        Column name or index for unique identifiers. ``None`` uses row
-        indices as IDs.
+        Column name or index for unique identifiers. ``None`` uses the
+        index of a DataFrame when it is unique, else row positions (see
+        "ID matching" in the README).
     cv : int or CV splitter, default=5
         Number of folds or a scikit-learn splitter instance.
     random_state : int or None, default=None
@@ -988,7 +912,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         -------
         ndarray of shape (n_samples,)
         """
-        return self._predict_impl(X, ids=ids)
+        return self._dispatch(X, ids, "predict")
 
     def decision_function(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Compute decision function using the appropriate fold model.
@@ -996,7 +920,7 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
         Available for estimators like SVMs and linear regressors with
         ``decision_function``.
         """
-        return self._decision_function_impl(X, ids=ids)
+        return self._dispatch(X, ids, "decision_function")
 
     def score(self, X: Any, y: Any, *, ids: Any | None = None, sample_weight: Any = None) -> float:
         """Return R^2 score on the given data using fold-aware predictions."""

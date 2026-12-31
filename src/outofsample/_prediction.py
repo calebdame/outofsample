@@ -13,8 +13,6 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-from ._routing import route_ids
-
 
 def align_proba(probs: np.ndarray, model_classes: np.ndarray, classes: np.ndarray) -> np.ndarray:
     """Align a probability matrix from a class-deficient model to the full class set.
@@ -74,11 +72,9 @@ def dispatch_predict(
     models: list[Any],
     general_model: Any,
     X_features: pd.DataFrame | np.ndarray,
-    id_to_fold: dict[Any, int],
-    ids: np.ndarray,
+    fold_indices: np.ndarray,
     method: str = "predict",
     classes: np.ndarray | None = None,
-    routing: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Route each row to its fold model and assemble predictions.
 
@@ -90,16 +86,13 @@ def dispatch_predict(
         models: Trained fold models, indexed by fold number.
         general_model: Fallback model trained on all data, used for unseen IDs.
         X_features: Feature matrix with the ID column already removed.
-        id_to_fold: Mapping from sample ID to its assigned fold index.
-        ids: 1-D array of identifiers, one per row of X_features.
+        fold_indices: Fold of every row, ``-1`` for the general model.
         method: Name of the model method to call. Typically ``"predict"``,
             ``"predict_proba"``, ``"decision_function"``, or ``"transform"``.
         classes: Full sorted class labels. When given and ``method`` is
             ``"predict_proba"``, each model's output columns are aligned to
             this class set (fold models trained on splits missing a rare
             class output fewer columns).
-        routing: Optional dict that is filled with the routing statistics
-            of this call (see ``routing_stats``). Costs one ``bincount``.
 
     Returns:
         Predictions assembled in the original row order. Shape depends on
@@ -113,10 +106,7 @@ def dispatch_predict(
     # Avoid materializing a full array copy for DataFrame input
     X_arr = np.asarray(X_features) if not is_df else None
     n_samples = len(X_features)
-    fold_indices = route_ids(id_to_fold, ids)
     unique_folds = np.unique(fold_indices)
-    if routing is not None:
-        routing.update(routing_stats(fold_indices, len(models)))
 
     # Result is an ndarray, or a list of ndarrays for multi-output predict_proba
     result: Any = None

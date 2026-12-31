@@ -69,7 +69,9 @@ analysis.
 held it out; only IDs never seen in training go to the general model. Under
 `strict=True`, prediction IDs whose type cannot match the training IDs (`"1"`
 vs `1`), missing IDs and float IDs too large to be exact raise, because the
-lookup would miss and training rows would be scored in-sample.
+lookup would miss and training rows would be scored in-sample. Without an ID
+column, rows are matched by a unique DataFrame index, or by position for
+arrays; positions are refused when the number of rows changed.
 
 ### 4. Stacking on in-sample predictions
 

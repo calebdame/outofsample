@@ -29,9 +29,8 @@ from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._routing import id_keys
+from ._rows import predict_rows, update_id_source
 from ._validation import (
-    check_id_kind,
-    extract_ids_and_features,
     slice_fit_params,
     training_id_kind,
     validate_target,
@@ -174,16 +173,6 @@ def record_refresh_state(
 # ----------------------------------------------------------------------
 
 
-def _split_group_col(est: Any, X: Any, X_features: pd.DataFrame):
-    if est.group_col is None:
-        return X_features, None
-    if est.group_col in X_features.columns:
-        return X_features.drop(columns=[est.group_col]), X_features[est.group_col].to_numpy()
-    if isinstance(X, pd.DataFrame) and est.group_col in X.columns:
-        return X_features, X[est.group_col].to_numpy()
-    raise ValueError(f"group_col '{est.group_col}' not found in X.")
-
-
 def _assign_folds(
     est: Any,
     id_list: list[Any],
@@ -268,8 +257,10 @@ def refresh_impl(
             "under strict=False, cannot be refreshed). Call fit instead."
         )
 
-    X_features, id_array, _ = extract_ids_and_features(X, est.id_col, ids=ids)
-    X_features, groups = _split_group_col(est, X, X_features)
+    rows = predict_rows(est, X, ids, new_rows=True)
+    X_features, id_array, groups = rows
+    if est.group_col is not None and groups is None:
+        raise ValueError(f"group_col '{est.group_col}' not found in X.")
     supervised = y is not None
     y_arr = validate_target(y) if supervised else None
     n = len(X_features)
@@ -290,7 +281,6 @@ def refresh_impl(
         )
 
     training_id_kind(id_array, strict=est.strict)  # refuses mixed or missing IDs
-    check_id_kind(est._training_id_kind(), id_array, strict=est.strict)
 
     id_list = id_keys(id_array)
     group_list = id_keys(groups) if groups is not None else None
@@ -345,13 +335,13 @@ def refresh_impl(
 
     for k in refit:
         model = clone(est.estimator)
-        rows = desired[k]
-        params = slice_fit_params(fit_params, n, rows)
+        train = desired[k]
+        params = slice_fit_params(fit_params, n, train)
         if supervised:
             assert y_arr is not None
-            model.fit(X_features.iloc[rows], y_arr[rows], **params)
+            model.fit(X_features.iloc[train], y_arr[train], **params)
         else:
-            model.fit(X_features.iloc[rows], **params)
+            model.fit(X_features.iloc[train], **params)
         est.models_[k] = model
         est._train_digests_[k] = desired_digest[k]
 
@@ -385,6 +375,7 @@ def refresh_impl(
     est.oos_index_ = fold_rows
     est.oos_ids_ = [id_array[rows] for rows in fold_rows]
     est.train_ids_ = train_ids
+    update_id_source(est, rows)
 
     est._refresh_outputs(X_features, y_arr, fold_rows)
     return est

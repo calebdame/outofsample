@@ -18,7 +18,8 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._prediction import routing_stats
 from ._routing import route_ids
-from ._validation import check_id_kind, extract_ids_and_features, id_kind, validate_target
+from ._rows import check_ids, predict_rows, route_rows
+from ._validation import extract_ids_and_features, validate_target
 
 _DEFAULT_ALPHAS = (0.01, 0.05, 0.10, 0.20, 0.32, 0.50)
 
@@ -167,21 +168,21 @@ def _resolve_by(model: Any, X: Any, ids: Any | None, by: str | None) -> np.ndarr
 # ----------------------------------------------------------------------
 
 
-def _router(model: Any) -> tuple[dict[Any, Any], int | None]:
-    """Find the ID lookup a fitted wrapper routes predictions with.
+def _router(model: Any) -> tuple[Any, int | None]:
+    """Find the fitted wrapper whose ID map routes the predictions of ``model``.
 
     Returns:
-        ``(lookup, n_folds)``: the mapping from training ID to fold index
-        (or, for bagging PU, to its row) and the number of fold models
-        (None when routing is not per fold).
+        ``(owner, n_folds)``: the wrapper that holds the ID map and the
+        number of fold models (None for bagging PU, which routes to
+        out-of-bag models instead of folds).
     """
     if hasattr(model, "meta_models_"):  # stacking (its final_estimator_ is the meta-model)
-        return model.id_to_fold_, len(model.meta_models_)
+        return model, len(model.meta_models_)
     if hasattr(model, "final_estimator_"):  # OOSPipeline
         return _router(model.final_estimator_)
     if hasattr(model, "pu_estimator_"):  # OOSPUClassifier
         if getattr(model, "method", None) == "bagging":
-            return model._bag_id_to_row_, None
+            return model, None
         return _router(model.pu_estimator_)
     inner = getattr(model, "oos_classifier_", None)
     if inner is None:
@@ -191,7 +192,7 @@ def _router(model: Any) -> tuple[dict[Any, Any], int | None]:
     if inner is not None:  # calibrated / conformal / CQR wrappers
         return _router(inner)
     if hasattr(model, "id_to_fold_") and hasattr(model, "models_"):
-        return model.id_to_fold_, len(model.models_)
+        return model, len(model.models_)
     raise TypeError(f"{type(model).__name__} is not a fitted outofsample wrapper with ID routing")
 
 
@@ -230,13 +231,16 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     """
     if not hasattr(model, "steps"):  # OOSPipeline is not a BaseEstimator
         check_is_fitted(model)
-    lookup, n_folds = _router(model)
-    _X_features, id_array, _ = extract_ids_and_features(X, model.id_col, ids=ids)
-    if lookup:
-        check_id_kind(id_kind(list(lookup.keys())), id_array, strict=getattr(model, "strict", True))
-    folds = route_ids(lookup, id_array)
-    if n_folds is None:  # row numbers, not folds
-        folds = np.minimum(folds, 0)
+    owner, n_folds = _router(model)
+    # Pipelines and PU models hand their inner models explicit IDs
+    source = model if hasattr(model, "_id_source_") else owner
+    rows = predict_rows(source, X, ids)
+    if source is not owner:
+        check_ids(owner, rows.ids)
+    if n_folds is None:  # row numbers of the out-of-bag matrix, not folds
+        folds = np.minimum(route_ids(owner._bag_id_to_row_, rows.ids), 0)
+    else:
+        folds = route_rows(owner, rows)
     return routing_stats(folds, n_folds)
 
 

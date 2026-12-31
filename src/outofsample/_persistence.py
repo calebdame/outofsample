@@ -42,6 +42,7 @@ from ._routing import (
     migrate_id_map,
     migrate_pipeline_state,
 )
+from ._rows import fitted_id_kind
 
 # Wrapper-specific fitted attributes persisted for each composite type.
 # Inner OOS models are stored recursively in subdirectories, not here.
@@ -92,6 +93,8 @@ _PU_ATTRS = (
     "refine_history_",
     "flipped_ids_",
     "_pos_corrected_scores_",
+    "_id_kind_",
+    "_id_source_",
 )
 _CQR_ATTRS = (
     "n_features_in_",
@@ -475,7 +478,8 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
         "n_features_in": model.n_features_in_,
         "n_folds": len(model.models_),
         "serializer": store.serializer,
-        "id_kind": model._training_id_kind() if model.id_to_fold_ else None,
+        "id_kind": fitted_id_kind(model) if model.id_to_fold_ else None,
+        "id_source": getattr(model, "_id_source_", None),
         "environment": _environment_metadata(),
     }
     if hasattr(model, "feature_names_in_"):
@@ -605,6 +609,8 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     # hold keys that are not normalized
     if meta.get("id_kind"):
         obj._id_kind_ = meta["id_kind"]
+    if meta.get("id_source"):
+        obj._id_source_ = meta["id_source"]
     migrate_fitted_state(obj)
 
     # Fold models
@@ -816,6 +822,7 @@ def _save_pipeline(model: Any, save_dir: Path, store: _Store) -> None:
         "step_names": step_names,
         "final_name": model.steps[-1][0],
         "nested_from": getattr(model, "nested_from_", None),
+        "attrs": _collect_attrs(model, ("_id_kind_", "_id_source_")),
     }
     store.dump(state, save_dir, "state")
     # Per-fold transformer chains of nested cross-fitting (plain estimators)
@@ -844,6 +851,8 @@ def _load_pipeline(base: Path, store: _Store) -> Any:
     # Artifacts written before nested cross-fitting have neither entry
     obj.nested_from_ = state.get("nested_from")
     obj.fold_chains_ = store.load(base, "fold_chains") if store.exists(base, "fold_chains") else []
+    for k, v in state.get("attrs", {}).items():
+        setattr(obj, k, v)
     migrate_pipeline_state(obj)
     return obj
 

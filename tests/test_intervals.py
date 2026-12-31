@@ -9,6 +9,7 @@ from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
 
 from outofsample import OOSConformalRegressor
+from outofsample._rows import predict_rows
 
 
 class TestBasicConformal:
@@ -867,7 +868,7 @@ class TestCVPlusReference:
 
     @staticmethod
     def _reference(model, X, alpha):
-        X_features, _ = model.oos_regressor_._extract_predict_features(X, None)
+        X_features = predict_rows(model.oos_regressor_, X, None).features
         fold_preds = np.column_stack([m.predict(X_features) for m in model.oos_regressor_.models_])
         scores = model.raw_abs_residuals_
         k_i = model._score_fold_indices_

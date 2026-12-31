@@ -428,7 +428,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `estimator` | estimator | required | Any sklearn-compatible estimator |
-| `id_col` | str, int, None | `"id"` | Row identifier column |
+| `id_col` | str, int, None | `"id"` | Row identifier column. `None`: the index of a DataFrame if it is unique, else row positions |
 | `cv` | int or splitter | `5` | Number of folds |
 | `random_state` | int or None | `None` | Seed for splitting |
 | `stratified` | bool | `True` | Stratified folds for classifiers |
@@ -439,6 +439,8 @@ Nothing is stored on the model; pass the reference data explicitly.
 **Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, float IDs too large to be exact, and target-dependent transformer steps in `OOSPipeline` that cannot be cross-fitted in a nested way (with `nested=False`, a calibrated or conformal final step, or a splitter that does not hold every row out exactly once). Pass `strict=False` to downgrade these to warnings.
 
 **ID matching.** Numeric IDs match by value (`1`, `1.0`, `np.int64(1)`). Dates and datetimes match by value in any unit or type (`datetime64[ns]`, `datetime64[D]`, `date`, `Timestamp`; a date is midnight), and time-zone-aware datetimes match by instant. Strings, bytes, UUIDs, tuples and other hashable objects match by equality.
+
+**Without an ID column.** With `id_col=None` and no `ids=`, a DataFrame with a unique index uses its index labels as IDs, so reordered rows and subsets are matched correctly. Arrays, and frames with repeated index labels, use row positions. Those only work for the training data itself in its original order: `predict` raises under `strict=True` when the number of rows differs from `fit`, but it cannot notice an array of the same length in another order. Reset indexes also restart at 0, so rows of a new frame then count as training rows. Prefer an ID column, or pass `ids=`.
 
 Conformal margins are infinite when a calibration set has fewer than `1/alpha - 1` residuals — no finite margin carries the coverage guarantee there; `fit` warns when it happens.
 

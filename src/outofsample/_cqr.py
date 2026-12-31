@@ -13,14 +13,13 @@ import warnings
 from typing import Any
 
 import numpy as np
-import pandas as pd
 from sklearn.base import BaseEstimator, MetaEstimatorMixin, RegressorMixin, clone
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSRegressor, _OOSBase
 from ._intervals import cross_conformal_quantiles
-from ._routing import route_ids
-from ._validation import extract_ids_and_features, reset_fitted_state, validate_target
+from ._rows import fit_rows
+from ._validation import reset_fitted_state, validate_target
 
 
 def _quantile_params(estimator: Any, quantile: float, quantile_param: str | None) -> dict:
@@ -261,13 +260,8 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         # Resolve the folds once so both quantile models share them exactly
         from ._convenience import _FixedSplitter
 
-        X_features, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
+        X_features, id_array, groups = fit_rows(self, X, ids)
         y_arr = validate_target(y, single_output_for=type(self).__name__)
-        groups = None
-        if self.group_col is not None:
-            if not (isinstance(X_features, pd.DataFrame) and self.group_col in X_features):
-                raise ValueError(f"group_col '{self.group_col}' not found in X.")
-            groups = X_features[self.group_col].to_numpy()
         temp = _OOSBase(
             estimator=lower_est,
             cv=self.cv,
@@ -360,7 +354,6 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
             raise ValueError(f"alpha must be in (0, 1), got {alpha}")
         q_lo = self.lower_regressor_.predict(X, ids=ids)
         q_hi = self.upper_regressor_.predict(X, ids=ids)
-        _X, id_array, _ = extract_ids_and_features(X, self.id_col, ids=ids)
 
         if alpha is None or alpha == self.alpha:
             if self.symmetric:
@@ -373,7 +366,7 @@ class OOSConformalQuantileRegressor(RegressorMixin, MetaEstimatorMixin, BaseEsti
         else:
             margins = self._fold_margins(alpha)
 
-        folds = route_ids(self.lower_regressor_.id_to_fold_, id_array)
+        folds = self.lower_regressor_._route(X, ids)
 
         def _route(per_fold: np.ndarray, general: float) -> np.ndarray:
             table = np.append(np.asarray(per_fold, dtype=float), general)
