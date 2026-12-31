@@ -425,6 +425,7 @@ def _refresh(
             train_ids.append(old_train_ids[k])
         else:
             train_ids.append(None)
+    est._row_labels_ = X_features.index.to_numpy()
     est.oos_index_ = fold_rows
     est.oos_ids_ = [id_array[rows] for rows in fold_rows]
     est.train_ids_ = train_ids

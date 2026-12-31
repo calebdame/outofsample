@@ -204,19 +204,15 @@ class TestOOSPredictions:
         model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
         model.fit(X, y)
         hp = model.get_oos_predictions()
-        assert "ids" in hp
-        assert "predictions" in hp
-        assert "fold_indices" in hp
-        assert len(hp["ids"]) == len(X)
-        assert len(hp["predictions"]) == len(X)
+        assert list(hp.columns)[:3] == ["id", "fold", "prediction"]
+        assert len(hp) == len(X)
 
     def test_get_oos_predictions_includes_probabilities(self, binary_clf_small):
         X, y = binary_clf_small
         model = OOSClassifier(LogisticRegression(max_iter=1000), id_col="id", cv=3, random_state=0)
         model.fit(X, y)
         hp = model.get_oos_predictions()
-        assert "probabilities" in hp
-        assert hp["probabilities"].shape == (len(X), 2)
+        np.testing.assert_allclose(hp[["probability_0", "probability_1"]], model.predict_proba(X))
 
 
 class TestVerbose:
@@ -413,7 +409,7 @@ class TestRareClassFolds:
         )
         model.fit(X, y)
         oos = model.get_oos_predictions()
-        assert oos["probabilities"].shape == (len(X), 3)
+        assert oos.filter(like="probability_").shape == (len(X), 3)
 
 
 class TestSampleWeightFitParam:

@@ -276,7 +276,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             self.feature_names_in_ = self.oos_classifier_.feature_names_in_
 
         # 2. Get OOS predictions with probabilities
-        oos_data = self.oos_classifier_.get_oos_predictions()
+        oos_data = self.oos_classifier_._oos_by_fold()
         if "probabilities" not in oos_data:
             raise ValueError(
                 "The underlying estimator does not support predict_proba. "

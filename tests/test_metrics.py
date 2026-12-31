@@ -245,8 +245,7 @@ class TestCallableScoring:
         )
         model.fit(X, y)
         oos = model.get_oos_predictions()
-        y_oos = y[np.concatenate(model.oos_index_)]
-        expected = fbeta_score(y_oos, oos["predictions"], beta=2)
+        expected = fbeta_score(y, oos["prediction"], beta=2)
         assert model.cv_results_["overall"]["f2"] == pytest.approx(expected)
 
     def test_sklearn_scorer_object_rejected(self, binary_clf_small):

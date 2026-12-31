@@ -19,7 +19,12 @@ from outofsample import (
     OOSClassifier,
     OOSConformalRegressor,
     OOSRegressor,
+    OOSStackingClassifier,
+    OOSStackingRegressor,
     OOSTransformer,
+    TimeFolds,
+    load_model,
+    save_model,
 )
 from outofsample._calibration import fit_single_calibrator
 
@@ -89,9 +94,8 @@ def test_get_oos_predictions_match_predict():
     X, _, y = _panel()
     model = OOSClassifier(LogisticRegression(), id_col="id", cv=4, random_state=0).fit(X, y)
     oos = model.get_oos_predictions()
-    order = np.concatenate(model.oos_index_)
-    np.testing.assert_array_equal(model.predict(X)[order], oos["predictions"])
-    np.testing.assert_allclose(model.predict_proba(X)[order], oos["probabilities"])
+    np.testing.assert_array_equal(model.predict(X), oos["prediction"])
+    np.testing.assert_allclose(model.predict_proba(X), oos.filter(like="probability_"))
 
 
 def test_transformer_fit_transform_matches_transform():
@@ -113,7 +117,7 @@ def test_cross_calibrators_exclude_own_fold():
     model = OOSCalibratedClassifier(
         LogisticRegression(), id_col="id", cv=4, random_state=0, calibration_method="platt"
     ).fit(X, y)
-    oos = model.oos_classifier_.get_oos_predictions()
+    oos = model.oos_classifier_._oos_by_fold()
     y_oos = y[np.concatenate(model.oos_classifier_.oos_index_)]
     for fold, (method, cal) in enumerate(model.calibrators_):
         mask = oos["fold_indices"] != fold
@@ -231,3 +235,82 @@ class TestUnboundedIntervals:
             warnings.simplefilter("always")
             OOSConformalRegressor(LinearRegression(), id_col="id", cv=3, random_state=0).fit(X, y)
         assert not [w for w in record if "infinite" in str(w.message)]
+
+
+def _stack(cls):
+    base = LogisticRegression() if cls is OOSStackingClassifier else LinearRegression()
+    return cls([("a", base)], id_col="id", cv=4, random_state=0)
+
+
+class TestOOSFrame:
+    """``get_oos_predictions`` lines up with the training data in every wrapper."""
+
+    @staticmethod
+    def _data(index):
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame({"id": np.arange(200) + 7, "a": rng.randn(200), "b": rng.randn(200)})
+        X.index = {
+            "positions": X.index,
+            "filtered": pd.Index(np.arange(0, 400, 2)),
+            "text": pd.Index([f"row{i}" for i in range(200)]),
+            "dates": pd.date_range("2024-01-01", periods=200, tz="Europe/Berlin"),
+        }[index]
+        y = pd.Series((X["a"] + rng.randn(200) > 0).astype(int), index=X.index)
+        order = rng.permutation(200)
+        return X.iloc[order], y.iloc[order]
+
+    @pytest.mark.parametrize("index", ["filtered", "text", "dates"])
+    @pytest.mark.parametrize("cls", [OOSStackingClassifier, OOSStackingRegressor])
+    def test_stacking(self, cls, index, tmp_path):
+        pytest.importorskip("skops")
+        X, y = self._data(index)
+        model = _stack(cls).fit(X, y)
+        self._check(model, X)
+        for fmt in ("joblib", "skops"):
+            save_model(model, tmp_path, name="m", version=fmt, format=fmt)
+            loaded = load_model(tmp_path, name="m", version=fmt)
+            np.testing.assert_allclose(loaded.predict(X), model.predict(X))
+            if fmt == "skops" and index == "dates":  # skops has no time zones
+                with pytest.raises(ValueError, match="were not saved"):
+                    loaded.get_oos_predictions()
+            else:
+                assert loaded.get_oos_predictions().index.equals(X.index)
+
+    @pytest.mark.parametrize("index", ["filtered", "text", "dates"])
+    def test_base_wrappers(self, index):
+        X, y = self._data(index)
+        for model in [
+            OOSClassifier(LogisticRegression(), cv=4, random_state=0),
+            OOSRegressor(LinearRegression(), cv=4, random_state=0),
+        ]:
+            self._check(model.fit(X, y), X)
+
+    @staticmethod
+    def _check(model, X):
+        oos = model.get_oos_predictions()
+        assert oos.index.equals(X.index)
+        np.testing.assert_array_equal(oos["id"], X["id"])
+        np.testing.assert_array_equal(oos["fold"], [model.id_to_fold_[i] for i in X["id"]])
+        np.testing.assert_allclose(oos["prediction"], model.predict(X))
+        if hasattr(model, "classes_"):
+            np.testing.assert_allclose(oos["probability_1"], model.predict_proba(X)[:, 1])
+
+    def test_rows_without_a_score_are_missing(self):
+        X, y = self._data("positions")
+        X = X.assign(t=np.arange(200))
+        cv = TimeFolds("t", n_splits=3)
+        base = OOSClassifier(LogisticRegression(), cv=cv).fit(X, y)
+        stack = OOSStackingClassifier([("a", LogisticRegression())], cv=cv).fit(X, y)
+        for model in (base, stack):
+            oos = model.get_oos_predictions()
+            scored = ~np.isnan(model.predict_proba(X)[:, 1])
+            assert oos.index.equals(X.index[scored])
+            np.testing.assert_allclose(
+                oos["probability_1"], model.predict_proba(X.loc[oos.index])[:, 1]
+            )
+
+    def test_array_input_uses_positions(self):
+        rng = np.random.RandomState(0)
+        X, y = rng.randn(60, 2), rng.randn(60)
+        oos = OOSRegressor(LinearRegression(), id_col=None, cv=3).fit(X, y).get_oos_predictions()
+        np.testing.assert_array_equal(oos.index, np.arange(60))

@@ -70,6 +70,7 @@
 - The documentation no longer promises a coverage of at least `1 - alpha` for new rows. It is close to that for most models, but the general model is not one of the models whose errors set the width: a linear regression with 100 rows and 100 features covers 66% at a target of 90%. `interval_method="cv_plus"` covers at least `1 - 2 * alpha` for any model
 - `OOSCalibratedClassifier` warns when a calibrator has fewer than 25 rows of the rarest class (100 for isotonic and Venn-ABERS). The calibrators of the folds then differ by chance, and the training rows are ranked worse than by the raw scores. The README has the size of the effect
 - An unknown `calibration_method`, and `"venn-abers"` with more than two classes, raise before the models are fitted
+- `get_oos_predictions()` returns a DataFrame with the columns `id`, `fold`, `prediction` and `probability_<class>`, in the order of the training data and with its index. It was a dict of arrays (`ids`, `fold_indices`, `predictions`, `probabilities`), and the base wrappers returned it in fold order, so that it silently did not line up with `y`
 
 ## 1.1.0 (2026-12-04)
 

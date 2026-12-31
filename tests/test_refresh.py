@@ -247,9 +247,8 @@ def test_oos_predictions_and_metrics_recomputed():
     model = OOSRegressor(LinearRegression(), cv=5, random_state=0)
     model.fit(X_old.drop(columns=["grp", "tag"]), y_old).refresh(X_all, y_all, strategy="assign")
     oos = model.get_oos_predictions()
-    assert len(oos["ids"]) == len(X_all)
-    order = np.argsort(oos["ids"])
-    np.testing.assert_allclose(oos["predictions"][order], model.predict(X_all))
+    np.testing.assert_array_equal(oos["id"], X_all["id"])
+    np.testing.assert_allclose(oos["prediction"], model.predict(X_all))
     assert len(model.cv_results_["folds"]) == 5
     assert "r2" in model.cv_results_["overall"]
 
@@ -268,7 +267,7 @@ def test_refresh_with_new_class():
     assert proba.shape == (180, 3)
     np.testing.assert_allclose(proba.sum(axis=1), 1.0)
     assert np.all(proba[:150, 2] == 0)  # old folds never saw class 2
-    assert "probabilities" in model.get_oos_predictions()
+    assert "probability_2" in model.get_oos_predictions()
 
 
 def test_known_ids_keep_their_fold():

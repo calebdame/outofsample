@@ -471,6 +471,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             classes=classes,
         )
         self.cv_results_ = {"overall": overall, "folds": per_fold}
+        self._row_labels_ = X_features.index.to_numpy()
         self._oos_ids_ = id_array
         self._oos_preds_ = preds
         self._oos_probs_ = probs
@@ -531,27 +532,37 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         """
         return self._route(X, ids, "predict")
 
-    def get_oos_predictions(self) -> dict[str, np.ndarray]:
+    def get_oos_predictions(self) -> pd.DataFrame:
         """Return the out-of-sample stacked predictions computed during ``fit``.
 
-        Unlike the base wrappers, results are in the original training row
-        order. They equal ``predict`` (and ``predict_proba``) on the
-        training data.
+        They equal ``predict`` (and ``predict_proba``) on the training data.
+        The rows are in the order of the training data and keep its index.
+        With ``TimeFolds``, rows without a prediction are missing.
 
         Returns:
-            Dict with keys ``"ids"``, ``"predictions"``, ``"fold_indices"``
-            and, for classifiers whose final estimator has
-            ``predict_proba``, ``"probabilities"``.
+            DataFrame with the columns ``id``, ``fold`` and ``prediction``
+            and, for classifiers whose final estimator has ``predict_proba``,
+            ``probability_<class>`` for every class.
         """
+        from ._estimators import oos_frame, take_rows
+
         check_is_fitted(self)
-        result = {
-            "ids": self._oos_ids_,
-            "predictions": self._oos_preds_,
-            "fold_indices": self._oos_folds_,
-        }
-        if self._oos_probs_ is not None:
-            result["probabilities"] = self._oos_probs_
-        return result
+        if not hasattr(self, "_oos_preds_"):
+            raise ValueError(
+                "The OOS predictions were not saved, because format='skops' cannot store the "
+                "index of the training data. Use format='joblib' or a plain index."
+            )
+        rows = np.flatnonzero(self._oos_folds_ >= 0)
+        # Stacks saved by 1.1.0 have no labels
+        labels = getattr(self, "_row_labels_", np.arange(len(self._oos_ids_)))
+        return oos_frame(
+            pd.Index(labels)[rows],
+            self._oos_ids_[rows],
+            self._oos_folds_[rows],
+            self._oos_preds_[rows],
+            take_rows(self._oos_probs_, rows),
+            getattr(self, "classes_", None),
+        )
 
 
 class _Path:
