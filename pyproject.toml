@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "outofsample"
-version = "1.1.0"
+version = "1.2.0"
 description = "Out-of-sample prediction wrappers for scikit-learn estimators"
 readme = "README.md"
 license = "BSD-3-Clause"

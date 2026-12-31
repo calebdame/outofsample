@@ -66,4 +66,4 @@ def __getattr__(name: str) -> object:
 try:
     __version__ = version("outofsample")
 except PackageNotFoundError:
-    __version__ = "1.1.0"
+    __version__ = "1.2.0"
