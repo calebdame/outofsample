@@ -57,3 +57,13 @@ def test_loads_and_scores_training_rows_out_of_sample(saved, id_type, name, fmt)
     with np.load(saved / f"{id_type}-{name}.npz") as old:
         if old["in_sample"] == 0:
             np.testing.assert_allclose(pred, old["pred"])
+
+
+@pytest.mark.parametrize("fmt", ["joblib", "pickle", "skops"])
+@pytest.mark.parametrize("name", legacy_models.HYBRID)
+def test_hybrid_models_ask_for_a_new_fit(saved, name, fmt):
+    if fmt == "skops":
+        pytest.importorskip("skops")
+    path = saved / f"hybrid-{name}-{fmt}"
+    with pytest.raises(ValueError, match=r"_cv='hybrid', which was removed .* Fit it again"):
+        joblib.load(path) if fmt == "pickle" else load_model(path)

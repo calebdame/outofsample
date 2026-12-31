@@ -11,7 +11,6 @@ from outofsample import (
     OOSClassifier,
     OOSConformalRegressor,
     OOSStackingClassifier,
-    drift_report,
     load_model,
     save_model,
 )
@@ -102,28 +101,6 @@ class _IgnoreLevel(LinearRegression):
 
     def predict(self, X):
         return super().predict(X[["a"]])
-
-
-class TestDrift:
-    @pytest.mark.parametrize(
-        ("reference", "current"),
-        [
-            (np.zeros(500), np.full(500, 7.0)),
-            (np.full(500, 7.0), np.zeros(500)),
-            (np.r_[np.zeros(475), np.arange(1, 26)], np.full(500, 6.0) + np.arange(500)),
-            (np.arange(500) % 2, np.ones(500)),
-        ],
-        ids=["constant_up", "constant_down", "mostly_zero", "binary"],
-    )
-    def test_total_shift_is_major(self, reference, current):
-        row = drift_report(pd.DataFrame({"x": reference}), pd.DataFrame({"x": current})).iloc[0]
-        assert row["severity"] == "major"
-
-    @pytest.mark.parametrize("make", [lambda r: r.poisson(0.1, 2000), lambda r: r.randn(2000)])
-    def test_same_distribution_has_no_drift(self, make):
-        rng = np.random.RandomState(0)
-        frames = [pd.DataFrame({"x": make(rng)}) for _ in range(2)]
-        assert drift_report(*frames).iloc[0]["severity"] == "none"
 
 
 class TestLabelLength:

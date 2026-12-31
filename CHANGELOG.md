@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+This release changes results and some interfaces. Read the next two lists before you upgrade.
+
+### Removed
+
+- `drift_report` and `classifier_two_sample_test`. Packages such as evidently, nannyml and alibi-detect compare two datasets. `routing_report` stays
+- `calibration_cv="hybrid"` with `hybrid_cv_cal`, and `conformal_cv="hybrid"` with `hybrid_cv_weight`. Use `"cross"` (default) or an integer. The conformal mode used the residual of a row for the interval of the same row, and rounded the weight to a whole number. Models saved by 1.1.0 with a hybrid mode do not load and must be fitted again; all others load
+- `OOSPipeline(nested=...)` and the attributes `transformers_`, `fold_chains_` and `nested_from_`. Every step is fitted inside each fold now
+
+The old names raise errors that say this.
+
+### Breaking changes in short
+
+The sections below have the details.
+
+- Results change: probabilities of `OOSCalibratedClassifier` with `"platt"` (default) and `"beta"`, scores of `OOSPipeline`, prior and scores of `OOSPUClassifier`, sets of `OOSConformalClassifier`, and predictions for new rows of a known group
+- `get_oos_predictions()` returns a DataFrame in the order of the training data, not a dict
+- `id_col=None` recognizes training rows by their content, not by their position
+- With `group_col`, `X` needs the group column at prediction time if it has new rows
+- Under `strict=True` (default) more input is refused: missing IDs, float IDs from 2^53 on, prediction groups of another type, and splitters that ignore `group_col`
+- `predict_proba` and `decision_function` exist only if the wrapped estimator has them
+- `scoring="log_loss"` is the log loss, not its negative
+- Pipelines saved by 1.1.0 with an integer `id_col` refuse to predict, and other old pipelines cannot be saved again
+
 ### Added
 
 - `n_jobs` in every wrapper, `OOSPipeline` and `predict_oos`: fits the fold models in threads, with the same results. The default is one after the other
@@ -16,7 +39,6 @@
 - Datetime IDs always match themselves. With `datetime64[ns]` IDs (the default in pandas 2) every training row was silently scored by the general model, i.e. in-sample; the same happened when the unit or type changed between `fit` and `predict` (`ns` vs `us`, `date` vs `datetime`). All wrappers now normalize IDs with one shared function: dates and datetimes match by value in any unit, time-zone-aware datetimes match by instant. Models saved by earlier versions are corrected when they are loaded
 - `OOSPipeline` keeps the time zone of ID and group columns between steps
 - Datetime IDs with sub-microsecond parts and time-zone-aware datetime IDs can be saved with `format="skops"` without listing extra trusted types
-- The default estimator of `classifier_two_sample_test` works on scikit-learn 1.2 and 1.3, the oldest supported versions
 - `OOSCalibratedClassifier` encodes binary labels before fitting the calibrators. With labels other than 0/1 the isotonic, temperature and Venn-ABERS methods returned wrong values (for labels 1/2 even "probabilities" above 1) or crashed (string labels), and `calibration_method="auto"` always fell back to Platt scaling for string labels
 - Targets of shape `(n, 1)`, e.g. `df[["y"]]`, are flattened with a `DataConversionWarning` in every wrapper. The conformal regressors broadcast them against 1-D predictions and returned intervals several times too wide (or of the wrong shape), and classifiers silently dropped stratification. Calibrated, conformal and stacking wrappers refuse targets with several columns with a clear error
 - A custom splitter that ignores `group_col` raises under `strict=True` (warns with `strict=False`) in every wrapper. Rows were silently scored by fold models that had seen their group
@@ -24,13 +46,12 @@
 - `OOSPUClassifier(method="bagging")` scores no row in-sample any more. Rows that landed in every bag, for example all unlabeled rows when there are fewer of them than labeled positives, were scored by models trained on them. Each ID is now left out of at least one bag, and a bag takes at most 80% of the unlabeled rows
 - `OOSPUClassifier(method="weighted")` keeps groups together in its second stage as well
 - Bagging `OOSPUClassifier` models trained on repeated IDs use the right out-of-bag models after `save_model`/`load_model`
-- `calibration_cv=<int>`/`"hybrid"` and `conformal_cv=<int>` keep rows that share an ID or a group in the same sub-fold. A row was calibrated by a calibrator that had seen other rows of its ID (AUC 0.59 on noise with six rows per ID), and conformal margins contained the residuals of the same ID
+- `calibration_cv=<int>` and `conformal_cv=<int>` keep rows that share an ID or a group in the same sub-fold. A row was calibrated by a calibrator that had seen other rows of its ID (AUC 0.59 on noise with six rows per ID), and conformal margins contained the residuals of the same ID
 - `OOSPipeline` with an integer `id_col` used a feature as the ID from the second step on, and dropped it from the features (accuracy 0.52 instead of 0.99). IDs and groups are now taken from `X` once and passed to every step. Such a pipeline saved by 1.1.0 refuses to predict and must be fitted again
 - A failed `save_model` leaves the previous artifact intact. It had already overwritten `metadata.json`, so the old model could not be loaded any more. The new artifact now replaces the old one only when it is complete, and files of your own in the directory are kept
 - `save_model` accepts numpy integers and `RandomState` objects as `random_state`
 - A failed `refresh` leaves the model as it was. An error while retraining used to leave it with a fold model but without its predictions
 - Mondrian intervals give every value of a numeric column with at most `mondrian_bins` distinct values (0/1, bool, small counts) its own bin, and missing values too. The two largest values shared a bin (coverage 1.0 and 0.8 at a 0.9 target for a 0/1 column), and one missing value removed all bins. `conditional_coverage` had the same bins, which hid the problem
-- `drift_report` finds shifts of columns dominated by one value. A constant that changed from 0 to 7 had a PSI of 0
 - Predicted string labels are no longer cut to the longest label the first fold model knows (after a `refresh` with a longer new class)
 - Randomized APS and RAPS draw one number per ID instead of one per position in the batch. Rows scored one at a time all got the same draw, which broke the coverage (0.80 instead of 0.90 for one seed). `random_state=None` picks a random seed and `RandomState` objects work
 - `sample_weight` reaches the calibrators of `OOSCalibratedClassifier`. They were fitted without weights and undid their effect

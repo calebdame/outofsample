@@ -10,6 +10,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils.metaestimators import _BaseComposition
 
 from ._facade import DelegatingWrapper, build_wrapper, shared_parameters
+from ._removed import ExplainsRemovedParameters, refuse_parameters
 from ._routing import migrate_pipeline_state
 from ._rows import fit_rows, with_group_column
 from ._sklearn import add_new_parameters, merge_sample_weight
@@ -40,7 +41,7 @@ class _StepPipeline(Pipeline):
         return self
 
 
-class OOSPipeline(DelegatingWrapper, _BaseComposition):
+class OOSPipeline(ExplainsRemovedParameters, DelegatingWrapper, _BaseComposition):
     """Chain transformers with a final estimator, all fitted inside each fold.
 
     The steps form one unit: for every fold, all of them are fitted on the
@@ -150,6 +151,7 @@ class OOSPipeline(DelegatingWrapper, _BaseComposition):
         Returns:
             self
         """
+        refuse_parameters(type(self), params)
         self._set_params("steps", **params)
         return self
 

@@ -1,13 +1,12 @@
 """Tests for routing and distribution-shift diagnostics."""
 
 import pickle
-import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
 from sklearn.base import clone
-from sklearn.ensemble import GradientBoostingRegressor, RandomForestClassifier
+from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -22,8 +21,6 @@ from outofsample import (
     OOSRegressor,
     OOSStackingClassifier,
     OOSTransformer,
-    classifier_two_sample_test,
-    drift_report,
     load_model,
     routing_report,
     save_model,
@@ -271,152 +268,3 @@ class TestLastRouting:
         assert not hasattr(load_model(tmp_path, name="m", version="v1"), "last_routing_")
         model.fit(X, y)
         assert not hasattr(model, "last_routing_")
-
-
-class TestDriftReport:
-    def _frame(self, n, rng, shift=0.0, cat_probs=(0.5, 0.3, 0.2)):
-        return pd.DataFrame(
-            {
-                "id": np.arange(n),
-                "x": rng.randn(n) + shift,
-                "z": rng.randn(n),
-                "cat": rng.choice(["a", "b", "c"], size=n, p=list(cat_probs)),
-            }
-        )
-
-    def test_same_distribution(self):
-        rng = np.random.RandomState(1)
-        ref, cur = self._frame(4000, rng), self._frame(4000, rng)
-        report = drift_report(ref, cur, id_col="id")
-        assert list(report["feature"]) == ["x", "z", "cat"]
-        assert list(report["kind"]) == ["numeric", "numeric", "categorical"]
-        assert (report["psi"] < 0.02).all()
-        assert (report["p_value"] > 0.001).all()
-        assert (report["severity"] == "none").all()
-        assert list(report["test"]) == ["ks", "ks", "chi2"]
-
-    def test_numeric_shift_flagged(self):
-        rng = np.random.RandomState(2)
-        ref, cur = self._frame(3000, rng), self._frame(3000, rng, shift=1.0)
-        report = drift_report(ref, cur, id_col="id").set_index("feature")
-        assert report.loc["x", "severity"] == "major"
-        assert report.loc["x", "p_value"] < 1e-10
-        assert report.loc["z", "severity"] == "none"
-
-    def test_categorical_shift_flagged(self):
-        rng = np.random.RandomState(3)
-        ref = self._frame(3000, rng)
-        cur = self._frame(3000, rng, cat_probs=(0.1, 0.3, 0.6))
-        report = drift_report(ref, cur, id_col="id").set_index("feature")
-        assert report.loc["cat", "severity"] == "major"
-        assert report.loc["cat", "p_value"] < 1e-10
-        assert report.loc["x", "severity"] == "none"
-
-    def test_new_category_and_missing(self):
-        ref = pd.DataFrame({"c": ["a", "b"] * 500, "v": np.arange(1000.0)})
-        cur = ref.copy()
-        cur.loc[:299, "c"] = "new"
-        cur.loc[:199, "v"] = np.nan
-        report = drift_report(ref, cur).set_index("feature")
-        assert report.loc["c", "psi"] > 0.25
-        assert report.loc["v", "missing_reference"] == 0.0
-        assert report.loc["v", "missing_current"] == pytest.approx(0.2)
-        assert report.loc["v", "missing_delta"] == pytest.approx(0.2)
-        assert report.loc["v", "psi"] > 0.25
-
-    def test_psi_known_value(self):
-        # Two bins (median split), proportions 0.5/0.5 vs 0.8/0.2
-        ref = pd.DataFrame({"v": np.r_[np.zeros(50), np.ones(50)]})
-        cur = pd.DataFrame({"v": np.r_[np.zeros(80), np.ones(20)]})
-        report = drift_report(ref, cur, bins=2)
-        expected = (0.8 - 0.5) * np.log(0.8 / 0.5) + (0.2 - 0.5) * np.log(0.2 / 0.5)
-        assert report.loc[0, "psi"] == pytest.approx(expected)
-
-    def test_model_drops_id_and_group(self, data):
-        X, y = data
-        X = X.assign(g=np.arange(len(X)) % 20)
-        model = OOSClassifier(LogisticRegression(), cv=4, group_col="g", random_state=0)
-        model.fit(X, y)
-        report = drift_report(X, X, model=model)
-        assert list(report["feature"]) == ["a", "b"]
-
-    def test_ndarray_and_datetime(self):
-        rng = np.random.RandomState(4)
-        report = drift_report(rng.randn(500, 2), rng.randn(500, 2) + np.array([0, 2]))
-        assert list(report["severity"]) == ["none", "major"]
-        dates = pd.date_range("2024-01-01", periods=400, freq="D")
-        ref = pd.DataFrame({"d": dates[:200]})
-        cur = pd.DataFrame({"d": dates[200:]})
-        assert drift_report(ref, cur).loc[0, "severity"] == "major"
-
-    def test_missing_column_and_bins(self):
-        ref = pd.DataFrame({"a": [1.0, 2.0], "b": [1.0, 2.0]})
-        with pytest.raises(ValueError, match="missing reference columns"):
-            drift_report(ref, ref[["a"]])
-        with pytest.raises(ValueError, match="bins"):
-            drift_report(ref, ref, bins=1)
-
-
-class TestClassifierTwoSampleTest:
-    def test_null_auc_near_half(self):
-        rng = np.random.RandomState(5)
-        ref = pd.DataFrame({"x": rng.randn(1500), "z": rng.randn(1500)})
-        cur = pd.DataFrame({"x": rng.randn(1500), "z": rng.randn(1500)})
-        result = classifier_two_sample_test(ref, cur, random_state=0)
-        assert abs(result["auc"] - 0.5) < 0.05
-        assert result["p_value"] > 0.001
-        assert result["n_reference"] == result["n_current"] == 1500
-        assert result["top_features"] is None
-
-    def test_shift_detected(self):
-        rng = np.random.RandomState(6)
-        ref = pd.DataFrame({"x": rng.randn(1000), "z": rng.randn(1000)})
-        cur = pd.DataFrame({"x": rng.randn(1000) + 1.5, "z": rng.randn(1000)})
-        result = classifier_two_sample_test(ref, cur, random_state=0)
-        assert result["auc"] > 0.8
-        assert result["p_value"] < 1e-10
-
-    def test_interaction_shift_missed_by_marginals(self):
-        # Same marginals, flipped correlation: only a joint test sees it
-        rng = np.random.RandomState(7)
-        x1 = rng.randn(2000)
-        ref = pd.DataFrame({"x": x1, "z": x1 + 0.1 * rng.randn(2000)})
-        x2 = rng.randn(2000)
-        cur = pd.DataFrame({"x": x2, "z": -x2 + 0.1 * rng.randn(2000)})
-        assert (drift_report(ref, cur)["severity"] == "none").all()
-        assert classifier_two_sample_test(ref, cur, random_state=0)["auc"] > 0.9
-
-    def test_deterministic(self):
-        rng = np.random.RandomState(8)
-        ref = pd.DataFrame({"x": rng.randn(400), "c": rng.choice(["a", "b"], 400)})
-        cur = pd.DataFrame({"x": rng.randn(400) + 0.3, "c": rng.choice(["a", "b"], 400)})
-        r1 = classifier_two_sample_test(ref, cur, random_state=3)
-        r2 = classifier_two_sample_test(ref, cur, random_state=3)
-        assert r1["auc"] == r2["auc"]
-        assert r1["p_value"] == r2["p_value"]
-
-    def test_custom_estimator_importances_and_model(self, data):
-        X, y = data
-        model = OOSClassifier(LogisticRegression(), cv=4, random_state=0).fit(X, y)
-        cur = X.assign(a=X["a"] + 3, id=X["id"] + 10_000)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            result = classifier_two_sample_test(
-                X,
-                cur,
-                model=model,
-                estimator=RandomForestClassifier(n_estimators=50, random_state=0),
-                random_state=0,
-            )
-        assert result["auc"] > 0.95
-        assert list(result["top_features"].index) == ["a", "b"]
-
-    def test_decision_function_estimator(self):
-        from sklearn.svm import LinearSVC
-
-        rng = np.random.RandomState(9)
-        ref = pd.DataFrame({"x": rng.randn(300)})
-        cur = pd.DataFrame({"x": rng.randn(300) + 2})
-        result = classifier_two_sample_test(ref, cur, estimator=LinearSVC(), random_state=0)
-        assert result["auc"] > 0.85
-        assert list(result["top_features"].index) == ["x"]

@@ -105,7 +105,7 @@ model.predict(X_new)       # rows after the training period: general model
 - New rows from the training period are scored by the model of their block, so `X` needs the time column. Without it, `predict` raises under `strict=True`.
 - With `group_col` or repeated IDs, the model for a block is trained without the past of the groups in that block. If every group appears in every block, no rows are left and `fit` says so. Then decide which question you ask: leave `group_col` out to score known customers at a later time.
 
-`TimeFolds` works in every wrapper except `OOSPUClassifier`, and in `OOSPipeline`. Calibrators, conformal margins and meta-models use earlier folds only, so for those wrappers the first two blocks have no score. Conformal coverage is not guaranteed when the data drifts, because it relies on past errors being like future ones. Not available with `TimeFolds`: integer or hybrid `calibration_cv` and `conformal_cv`, `interval_method="cv_plus"`, `normalize=True`, `mondrian="difficulty"` and `refresh`.
+`TimeFolds` works in every wrapper except `OOSPUClassifier`, and in `OOSPipeline`. Calibrators, conformal margins and meta-models use earlier folds only, so for those wrappers the first two blocks have no score. Conformal coverage is not guaranteed when the data drifts, because it relies on past errors being like future ones. Not available with `TimeFolds`: integer `calibration_cv` and `conformal_cv`, `interval_method="cv_plus"`, `normalize=True`, `mondrian="difficulty"` and `refresh`.
 
 ## Hyperparameter Search
 
@@ -155,7 +155,7 @@ calibrated_probs = model.predict_proba(X)
 | `"temperature"` | Divides the log-odds by one number. Cannot correct a score that is too high or too low on average |
 | `"venn-abers"` | Binary only. Also gives probability intervals with `predict_proba_interval` |
 
-Calibration strategies: `calibration_cv="cross"` (default), `int` for CV sub-folds, `"hybrid"` for blended. `sample_weight` is used for the model and the calibrators.
+Calibration strategies: `calibration_cv="cross"` (default) or `int` for CV sub-folds. `sample_weight` is used for the model and the calibrators.
 
 **Few positives.** Each fold has its own calibrator, because a calibrator must not see the rows it scores. These calibrators differ by chance, so calibration lowers the ranking of the training rows a little. What counts is the number of rows of the rarest class per calibrator:
 
@@ -197,7 +197,7 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 | `alpha` | Miscoverage rate (0.1 = 90% intervals) |
 | `normalize` | Adaptive widths via OOS residual prediction |
 | `symmetric` | `False` for independent upper/lower scaling |
-| `conformal_cv` | `"cross"`, `"hybrid"`, or int for sub-fold quantiles |
+| `conformal_cv` | `"cross"` (default) or int for sub-fold quantiles |
 | `mondrian` | `"difficulty"` or a feature column: one margin per bin, so that the coverage is close to `1 - alpha` within each bin |
 | `interval_method` | `"quantile"` (default) or `"cv_plus"` (Barber et al. CV+ for new rows; jackknife+ via `cv="loo"`). Training rows always get intervals from the model that held them out |
 
@@ -463,26 +463,6 @@ model.last_routing_          # same dict, for the most recent predict/predict_pr
 
 Works for every wrapper (calibrated, conformal, CQR, conformal sets, PU, stacking, `OOSPipeline`) and for models restored with `load_model`. A high `share_general` on data you expected to overlap the training set usually points to re-keyed or re-typed IDs.
 
-**Distribution shift between training and scoring data:**
-
-```python
-from outofsample import drift_report, classifier_two_sample_test
-
-drift_report(X_train, X_score, model=model)   # per feature; drops the model's id/group columns
-classifier_two_sample_test(X_train, X_score, model=model, random_state=0)
-# {'auc': 0.51, 'p_value': 0.31, 'n_reference': ..., 'n_current': ..., 'top_features': None}
-```
-
-| Output | Meaning |
-|---|---|
-| `psi` | Population stability index over reference quantile bins (numeric) or categories; missing values get their own bin |
-| `severity` | `"none"` (PSI < 0.1), `"moderate"` (0.1–0.25), `"major"` (≥ 0.25) |
-| `test`, `statistic`, `p_value` | Kolmogorov-Smirnov (numeric) or chi-square (categorical), unadjusted |
-| `missing_reference`, `missing_current`, `missing_delta` | Share of missing values and its change |
-| `auc` (two-sample test) | Out-of-sample AUC of a domain classifier (reference vs current); ~0.5 means no detectable shift, and it catches joint shifts per-feature tests miss |
-
-Nothing is stored on the model; pass the reference data explicitly.
-
 ## Suspicious Rows
 
 `suspicious_rows` ranks rows by how strongly their label disagrees with the model that never saw them: likely label errors in classification, outlying targets in regression. It takes any fitted wrapper and uses out-of-sample predictions only. A model that trained on a row has learnt its label, so in-sample scores find nothing.
@@ -534,8 +514,6 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `save_model` / `load_model` | Persistence (`format="joblib"` or `"skops"`) |
 | `get_untrusted_types` | Types a skops artifact needs trusted before loading |
 | `routing_report(model, X)` | Share of rows routed to fold models vs the general model |
-| `drift_report(X_ref, X_cur)` | Per-feature PSI, KS/chi-square, missing-share shift |
-| `classifier_two_sample_test(X_ref, X_cur)` | Domain-classifier AUC test for multivariate shift |
 | `suspicious_rows(model, X, y)` | Rows ranked by disagreement between label and out-of-sample prediction |
 
 ### Common Parameters
@@ -557,6 +535,8 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 **Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (about 2.6 times faster on 30,000 rows with 4 threads). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
 
 **Metrics.** `cv_results_` has accuracy, F1, precision, recall, log loss and, for binary targets, ROC AUC by default; R², MSE and MAE for regressors. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
+
+**Weights and conformal intervals.** `sample_weight` is used to train the models, not in the conformal margins: every row counts the same there. The coverage refers to data distributed like the unweighted training rows. If the weights stand for another population, the coverage in that population can differ.
 
 **Early stopping.** Arguments of `fit` that do not have one value per training row, such as `eval_set`, reach every fold model unchanged. Rows in `eval_set` that are also in `X` help to choose the number of rounds for the model that scores them. Use a separate set of rows, or an estimator that splits its own training rows (`early_stopping=True` in scikit-learn).
 

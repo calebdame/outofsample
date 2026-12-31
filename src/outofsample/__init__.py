@@ -7,12 +7,13 @@ from ._compat import SHAPWrapper
 from ._conformal_classifier import OOSConformalClassifier
 from ._convenience import predict_oos
 from ._cqr import OOSConformalQuantileRegressor
-from ._diagnostics import classifier_two_sample_test, drift_report, routing_report
+from ._diagnostics import routing_report
 from ._estimators import OOSClassifier, OOSModel, OOSRegressor
 from ._intervals import OOSConformalRegressor
 from ._persistence import UntrustedTypesError, get_untrusted_types, load_model, save_model
 from ._pipeline import OOSPipeline
 from ._pu import OOSPUClassifier
+from ._removed import FUNCTIONS as _REMOVED_FUNCTIONS
 from ._search import OOSSearch
 from ._stacking import OOSStackingClassifier, OOSStackingRegressor
 from ._suspicious import suspicious_rows
@@ -36,8 +37,6 @@ __all__ = [
     "SHAPWrapper",
     "TimeFolds",
     "UntrustedTypesError",
-    "classifier_two_sample_test",
-    "drift_report",
     "get_untrusted_types",
     "load_model",
     "predict_oos",
@@ -45,6 +44,13 @@ __all__ = [
     "save_model",
     "suspicious_rows",
 ]
+
+
+def __getattr__(name: str) -> object:
+    if name in _REMOVED_FUNCTIONS:
+        raise ImportError(f"{name} {_REMOVED_FUNCTIONS[name]}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 try:
     __version__ = version("outofsample")

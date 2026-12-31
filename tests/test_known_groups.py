@@ -29,12 +29,6 @@ MODELS = {
         ),
         lambda m, X: m.predict_proba(X)[:, 1],
     ),
-    "calibrated_hybrid": (
-        lambda **k: OOSCalibratedClassifier(
-            DecisionTreeClassifier(max_depth=3, random_state=0), calibration_cv="hybrid", **k
-        ),
-        lambda m, X: m.predict_proba(X)[:, 1],
-    ),
     "conformal_sub_folds": (
         lambda **k: OOSConformalRegressor(LinearRegression(), conformal_cv=2, alpha=0.3, **k),
         lambda m, X: np.c_[m.predict_interval(X), m.predict_interval(X, alpha=0.4)],

@@ -120,50 +120,6 @@ class TestConformalCV:
         intervals = model.predict_interval(X)
         assert intervals.shape == (len(X), 2)
 
-    def test_hybrid_mode(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv="hybrid",
-        )
-        model.fit(X, y)
-        intervals = model.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
-        cov = model.coverage(X, y)
-        assert cov >= 0.85
-
-    def test_hybrid_custom_weight(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv="hybrid",
-            hybrid_cv_weight=5.0,
-        )
-        model.fit(X, y)
-        intervals = model.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
-
-    def test_hybrid_unseen_ids(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv="hybrid",
-        )
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        intervals = model.predict_interval(X_new)
-        assert np.all(np.isfinite(intervals))
-
     def test_invalid_conformal_cv_raises(self, regression_data):
         X, y = regression_data
         model = OOSConformalRegressor(LinearRegression(), conformal_cv="invalid")
@@ -233,20 +189,6 @@ class TestNormalized:
         widths = model.interval_width(X)
         # Widths should vary (std > 0) when normalized
         assert np.std(widths) > 0.01, "Normalized widths should vary across samples"
-
-    def test_normalized_with_hybrid(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv="hybrid",
-            normalize=True,
-        )
-        model.fit(X, y)
-        intervals = model.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
 
 
 class TestAsymmetric:
@@ -442,15 +384,6 @@ class TestMultiAlpha:
             model.predict_interval(X), model.predict_interval(X, alpha=0.1)
         )
 
-    def test_multi_alpha_hybrid_mode(self, regression_data):
-        model, X, _y = self._fit(regression_data, conformal_cv="hybrid")
-        w95 = model.interval_width(X, alpha=0.05).mean()
-        w70 = model.interval_width(X, alpha=0.30).mean()
-        assert w95 >= w70
-        np.testing.assert_array_almost_equal(
-            model.predict_interval(X), model.predict_interval(X, alpha=0.1)
-        )
-
     def test_multi_alpha_normalized(self, regression_data):
         model, X, y = self._fit(regression_data, normalize=True)
         assert model.coverage(X, y, alpha=0.05) >= model.coverage(X, y, alpha=0.30)
@@ -563,7 +496,7 @@ class TestCVPlus:
             cv=5,
             alpha=0.1,
             interval_method="cv_plus",
-            conformal_cv="hybrid",
+            conformal_cv=3,
         )
         with pytest.warns(UserWarning, match="conformal_cv"):
             model.fit(X, y)

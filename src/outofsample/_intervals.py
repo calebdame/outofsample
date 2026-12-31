@@ -13,7 +13,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, MetaEstimatorMixin, RegressorMixin
-from sklearn.model_selection import KFold
 from sklearn.utils.validation import check_is_fitted
 
 from ._binning import assign_bins, occupied_cuts
@@ -21,6 +20,7 @@ from ._diagnostics import conditional_coverage as _conditional_coverage
 from ._diagnostics import coverage_curve as _coverage_curve
 from ._estimators import OOSRegressor
 from ._prediction import drop_unscored
+from ._removed import ExplainsRemovedParameters, refuse_hybrid
 from ._routing import (
     migrate_fitted_state,
     subfold_splits,
@@ -198,7 +198,9 @@ def _shifted_order_stat(shifts: np.ndarray, lists: list[np.ndarray], k: int) -> 
     return np.where(tied, first, cand[np.arange(len(shifts)), at])
 
 
-class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator):
+class OOSConformalRegressor(
+    ExplainsRemovedParameters, WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin, BaseEstimator
+):
     """Cross-conformal prediction intervals for regression.
 
     Wraps an ``OOSRegressor`` and computes prediction intervals using the
@@ -265,7 +267,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         scoring: str | list[str] | dict[str, Any] | None = None,
         alpha: float = 0.1,
         conformal_cv: str | int = "cross",
-        hybrid_cv_weight: float = 2.0,
         normalize: bool = False,
         normalize_estimator: Any = None,
         symmetric: bool = True,
@@ -286,14 +287,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             verbose: 0 = silent, 1 = progress bar.
             scoring: Metrics for OOS folds.
             alpha: Miscoverage rate (0.1 = 90% intervals).
-            conformal_cv: ``"cross"``, ``"hybrid"``, or int >= 2 for
-                sub-fold quantiles. ``"hybrid"`` pools cross-model
-                residuals with model-specific CV residuals, weighting
-                CV residuals by ``hybrid_cv_weight``.
-            hybrid_cv_weight: Weight given to each CV residual relative
-                to each cross residual when ``conformal_cv="hybrid"``.
-                Default 2.0 (CV residuals count double). Ignored for
-                other modes.
+            conformal_cv: ``"cross"``, or an int >= 2 for sub-fold quantiles.
             normalize: If True, train a secondary model to predict residual
                 magnitude from features, then normalize nonconformity scores
                 by predicted difficulty. Produces adaptive-width intervals
@@ -347,7 +341,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         self.scoring = scoring
         self.alpha = alpha
         self.conformal_cv = conformal_cv
-        self.hybrid_cv_weight = hybrid_cv_weight
         self.normalize = normalize
         self.normalize_estimator = normalize_estimator
         self.symmetric = symmetric
@@ -420,10 +413,9 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         fit_params = merge_sample_weight(fit_params, sample_weight)
         conf_cv = self.conformal_cv
         is_int = isinstance(conf_cv, int) and not isinstance(conf_cv, bool)
-        if not (is_int or conf_cv in ("cross", "hybrid")):
-            raise ValueError(
-                f"conformal_cv must be 'cross', 'hybrid', or an int >= 2, got {conf_cv!r}"
-            )
+        refuse_hybrid("conformal_cv", conf_cv)
+        if not (is_int or conf_cv == "cross"):
+            raise ValueError(f"conformal_cv must be 'cross' or an int >= 2, got {conf_cv!r}")
         if is_int and int(conf_cv) < 2:
             raise ValueError(f"conformal_cv int must be >= 2, got {conf_cv}")
         if not 0 < self.alpha < 1:
@@ -558,8 +550,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         # 3. Compute quantiles based on strategy
         if self.conformal_cv == "cross":
             self._fit_cross_quantiles(abs_residuals, fold_indices, n_folds)
-        elif self.conformal_cv == "hybrid":
-            self._fit_hybrid_quantiles(abs_residuals, fold_indices, n_folds)
         elif isinstance(self.conformal_cv, int):
             rows = predict_rows(self.oos_regressor_, X, ids, check=False)
             oos_groups = None if rows.groups is None else rows.groups[all_oos_indices]
@@ -591,7 +581,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
     def _warn_if_unbounded(self) -> None:
         """Warn when some calibration set is too small for a finite margin."""
         values = [self.general_quantile_]
-        if self._conformal_mode_ in ("cross", "hybrid"):
+        if self._conformal_mode_ == "cross":
             values.extend(self.quantiles_[int(self._forward()) :])
         else:
             values.extend(q for fold in self._fold_quantile_data_ for q, _pos in fold)
@@ -604,73 +594,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 UserWarning,
                 stacklevel=3,
             )
-
-    def _fit_hybrid_quantiles(
-        self, abs_residuals: np.ndarray, fold_indices: np.ndarray, n_folds: int
-    ) -> None:
-        """Hybrid: pool cross residuals + CV residuals with configurable weighting.
-
-        For fold i, computes a single quantile from:
-        - Cross residuals: absolute residuals from folds != i (weight 1.0 each)
-        - CV residuals: absolute residuals from fold i's own sub-fold holdout
-          (weight ``hybrid_cv_weight`` each)
-
-        The weighted pool is built by repeating CV residuals proportionally,
-        then computing the quantile from the combined pool.
-
-        Args:
-            abs_residuals: Absolute OOS residuals.
-            fold_indices: Fold assignment per residual.
-            n_folds: Number of folds.
-        """
-        w = self.hybrid_cv_weight
-        rng = np.random.RandomState(self.random_state)
-        # Use 2 sub-folds for the CV component
-        cv_cal = 2
-
-        self.quantiles_ = []
-        # CV-train positions per fold/sub-fold, kept for any-alpha recomputation
-        self._hybrid_train_pos_: list[list[np.ndarray]] = []
-
-        for fold_i in range(n_folds):
-            fold_mask = fold_indices == fold_i
-            fold_positions = np.where(fold_mask)[0]
-            cross_mask = fold_indices != fold_i
-            cross_residuals = abs_residuals[cross_mask]
-
-            n_fold = len(fold_positions)
-            if n_fold < cv_cal:
-                # Not enough for sub-folding; use cross residuals only
-                q = self._conformal_quantile(cross_residuals)
-                self.quantiles_.append(q)
-                self._hybrid_train_pos_.append([])
-                continue
-
-            # Split fold i into sub-folds for CV residuals
-            sub_splitter = KFold(n_splits=cv_cal, shuffle=True, random_state=rng)
-            fold_quantiles_per_subfold: list[float] = []
-            fold_train_pos: list[np.ndarray] = []
-
-            for sub_train_idx, _sub_test_idx in sub_splitter.split(fold_positions):
-                cv_train_pos = fold_positions[sub_train_idx]
-                cv_residuals = abs_residuals[cv_train_pos]
-                fold_train_pos.append(cv_train_pos)
-
-                # Build weighted pool: repeat CV residuals to achieve weighting
-                # If w=2.0 and we have 100 cross + 50 cv, effective pool is
-                # 100 cross + 100 cv (each cv residual counted twice)
-                n_cv_repeats = max(1, round(w))
-                cv_repeated = np.repeat(cv_residuals, n_cv_repeats)
-                pooled = np.concatenate([cross_residuals, cv_repeated])
-
-                q = self._conformal_quantile(pooled)
-                fold_quantiles_per_subfold.append(q)
-
-            # Average quantiles across sub-folds for this fold
-            self.quantiles_.append(float(np.mean(fold_quantiles_per_subfold)))
-            self._hybrid_train_pos_.append(fold_train_pos)
-
-        self._conformal_mode_ = "hybrid"
 
     def _fit_cross_quantiles(
         self, abs_residuals: np.ndarray, fold_indices: np.ndarray, n_folds: int
@@ -1072,7 +995,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 self.mondrian_general_quantiles_,
                 self.general_quantile_,
             )
-        if self._conformal_mode_ in ("cross", "hybrid"):
+        if self._conformal_mode_ == "cross":
             folds = route_rows(self.oos_regressor_, rows)
             # The last entry of the table is the general quantile (fold -1)
             margins = with_general(self.quantiles_, self.general_quantile_)[folds]
@@ -1144,24 +1067,6 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
                 )
                 for i in range(n_folds)
             ]
-        elif self._conformal_mode_ == "hybrid":
-            n_cv_repeats = max(1, round(self.hybrid_cv_weight))
-            quantiles = []
-            for fold_i in range(n_folds):
-                cross_scores = scores[fold_indices != fold_i]
-                train_pos_list = self._hybrid_train_pos_[fold_i]
-                if not train_pos_list:
-                    # This fold fell back to cross-only at fit time
-                    quantiles.append(self._conformal_quantile(cross_scores, alpha))
-                    continue
-                sub_qs = [
-                    self._conformal_quantile(
-                        np.concatenate([cross_scores, np.repeat(scores[train_pos], n_cv_repeats)]),
-                        alpha,
-                    )
-                    for train_pos in train_pos_list
-                ]
-                quantiles.append(float(np.mean(sub_qs)))
         else:
             # cv_calibrate mode: quantile per (fold, sub-fold)
             margins = np.full(len(rows.ids), general_q)
