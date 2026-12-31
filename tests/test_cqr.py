@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, QuantileRegressor
 from sklearn.pipeline import make_pipeline
@@ -213,3 +213,38 @@ class TestIntegration:
         ).fit(X, y)
         assert pipe.predict_interval(X).shape == (600, 2)
         assert 0.8 <= pipe.coverage(X, y) <= 1.0
+
+
+class TestCrossingQuantiles:
+    """Two separate quantile models can cross; the band uses them in order."""
+
+    class Shifted(RegressorMixin, BaseEstimator):
+        """Predicts ``x + level``, upside down for x > 1."""
+
+        def __init__(self, level=0.5):
+            self.level = level
+
+        def fit(self, X, y):
+            self.fitted_ = True
+            return self
+
+        def predict(self, X):
+            x = np.asarray(X)[:, 0]
+            return x + np.where(x > 1, -1, 1) * 2 * (self.level - 0.5)
+
+    @pytest.mark.parametrize("symmetric", [True, False])
+    def test_band_and_coverage(self, symmetric):
+        rng = np.random.RandomState(0)
+        X = rng.randn(2000, 1)
+        y = X[:, 0] + 0.5 * rng.randn(2000)
+        model = OOSConformalQuantileRegressor(
+            self.Shifted(), id_col=None, quantile_param="level", symmetric=symmetric, random_state=0
+        ).fit(X, y)
+        width = np.diff(model.predict_interval(X), axis=1)[:, 0]
+        crossing = X[:, 0] > 1
+        assert crossing.sum() > 200
+        # The same errors, so the same widths; crossed rows had a width of 0 before
+        assert width[crossing].mean() == pytest.approx(width[~crossing].mean(), rel=0.02)
+        covered = np.abs(y - X[:, 0]) <= width / 2
+        assert covered[crossing].mean() == pytest.approx(0.9, abs=0.04)
+        assert covered[~crossing].mean() == pytest.approx(0.9, abs=0.02)

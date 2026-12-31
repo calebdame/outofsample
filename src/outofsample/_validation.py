@@ -52,7 +52,7 @@ def extract_ids_and_features(
     X_df = to_dataframe(X)
 
     if len(X_df) == 0:
-        raise ValueError("X must not be empty")
+        raise ValueError("X has no rows")
 
     if ids is not None:
         ids_arr = as_id_array(ids)
@@ -101,6 +101,11 @@ def split_groups(
     """
     if group_col is None:
         return X_features, None
+    if isinstance(group_col, (list, np.ndarray, pd.Index, pd.Series)):
+        raise TypeError(
+            f"group_col must be the name of one column, got {list(group_col)!r}. Combine the "
+            "columns first, e.g. X['group'] = X[['a', 'b']].astype(str).agg('_'.join, axis=1)."
+        )
     if group_col in X_features.columns:
         groups = X_features[group_col].to_numpy()
         return X_features.drop(columns=[group_col]), groups
@@ -123,11 +128,14 @@ def to_dataframe(X: Any) -> pd.DataFrame:
         A pandas DataFrame representation of the input.
 
     Raises:
-        TypeError: If X cannot be converted to a DataFrame, or is sparse.
+        TypeError: If X cannot be converted to a DataFrame, or is sparse or
+            a Polars frame.
         ValueError: If X is one-dimensional.
     """
     if isinstance(X, pd.DataFrame):
         return X
+    if type(X).__module__.partition(".")[0] == "polars":
+        raise TypeError("Polars input is not supported. Use X.to_pandas().")
     if sparse.issparse(X):
         raise TypeError(
             "Sparse X is not supported, dense data is required. Use X.toarray(), or "

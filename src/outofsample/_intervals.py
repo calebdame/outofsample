@@ -1315,7 +1315,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
         y: Any,
         *,
         ids: Any | None = None,
-        by: str | None = None,
+        by: Any = None,
         bins: int = 10,
         alpha: float | None = None,
     ) -> pd.DataFrame:
@@ -1328,7 +1328,8 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             y: True targets.
             ids: Explicit ID array.
             by: ``None`` (Mondrian variable when fitted, else prediction),
-                ``"prediction"``, ``"difficulty"``, or a column name.
+                ``"prediction"``, ``"difficulty"``, a column of X (also one that is not a
+                feature), or an array with one value per row.
             bins: Quantile bins for numeric conditioning variables.
             alpha: Override miscoverage rate. None uses the fitted alpha.
 

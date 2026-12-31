@@ -533,6 +533,10 @@ Nothing is stored on the model; pass the reference data explicitly.
 
 **Parallel fits.** `n_jobs=4` fits four models at a time and gives the same results as `n_jobs=None`. It helps with models that use one core, such as `GradientBoostingClassifier` (about 2.6 times faster on 30,000 rows with 4 threads). It does not help with models that use all cores already, such as a random forest with its own `n_jobs`. Each running fit holds its own copy of its training rows, so expect two to three times the memory.
 
+**Metrics.** `cv_results_` has accuracy, F1, precision, recall, log loss and, for binary targets, ROC AUC by default; R², MSE and MAE for regressors. `scoring` takes scikit-learn names such as `"average_precision"`, `"neg_brier_score"` or `"neg_root_mean_squared_error"`, or functions `f(y_true, y_pred)`.
+
+**Early stopping.** Arguments of `fit` that do not have one value per training row, such as `eval_set`, reach every fold model unchanged. Rows in `eval_set` that are also in `X` help to choose the number of rounds for the model that scores them. Use a separate set of rows, or an estimator that splits its own training rows (`early_stopping=True` in scikit-learn).
+
 **ID matching.** Numeric IDs match by value (`1`, `1.0`, `np.int64(1)`). Dates and datetimes match by value in any unit or type (`datetime64[ns]`, `datetime64[D]`, `date`, `Timestamp`; a date is midnight), and time-zone-aware datetimes match by instant. Strings, bytes, UUIDs, tuples and other hashable objects match by equality.
 
 **Without an ID column.** With `id_col=None` a training row is recognized by its content: the features, and the group and time column if used. It is found in any order or subset, as a DataFrame or an array, and after a round trip through CSV or `float32` (numbers are compared to about 7 digits). Everything else is a new row. The index of a DataFrame is ignored. Three consequences:
