@@ -427,7 +427,7 @@ The serializer is recorded in the artifact metadata and detected by `load_model`
 
 ## Diagnostics
 
-**Routing: how many rows get out-of-sample scores?** Rows whose ID was seen during training are scored by the fold model that held them out; new rows of a known group go to the fold model that held the group out if `X` has the `group_col`; all other rows go to the general model. `routing_report` tells you the split without predicting, and every prediction call records the same statistics in `last_routing_`:
+**Routing: how many rows get out-of-sample scores?** Rows whose ID was seen during training are scored by the fold model that held them out; new rows of a known group go to the fold model that held the group out; all other rows go to the general model. `routing_report` tells you the split without predicting, and every prediction call records the same statistics in `last_routing_`:
 
 ```python
 from outofsample import routing_report
@@ -503,7 +503,7 @@ Nothing is stored on the model; pass the reference data explicitly.
 | `cv` | int, splitter or list | `5` | Number of folds, a scikit-learn splitter, a list of `(train_idx, test_idx)` pairs, or `TimeFolds` |
 | `random_state` | int or None | `None` | Seed for splitting |
 | `stratified` | bool | `True` | Stratified folds for classifiers |
-| `group_col` | str or None | `None` | Group column for panel data. Keep it in `X` at predict time, so that new rows of known groups are matched to their fold |
+| `group_col` | str or None | `None` | Group column for panel data. `X` needs it at predict time too, for new rows; missing values are allowed |
 | `scoring` | str, list, dict, None | `None` | Metric names, or a dict of names / functions `f(y_true, y_pred)` |
 | `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs) or a metric name is unknown |
 | `n_jobs` | int or None | `None` | Number of models fitted at the same time, in threads (`-1`: all cores) |

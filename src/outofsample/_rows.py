@@ -172,7 +172,7 @@ def predict_rows(est: Any, X: Any, ids: Any | None, *, check: bool = True) -> Ro
     rows = _split(X, est, ids, by_position=by_position)
     if check:
         check_ids(est, rows.ids)
-        _check_groups(est, rows.groups)
+        _check_groups(est, rows)
     return rows
 
 
@@ -197,16 +197,29 @@ def _check_positions(est: Any, source: dict[str, Any], n_rows: int) -> None:
     warnings.warn(message, UserWarning, stacklevel=5)
 
 
-def _check_groups(est: Any, groups: np.ndarray | None) -> None:
-    """Refuse groups of another type than the training groups, which never match."""
-    known = getattr(est, "group_to_fold_", None) or getattr(est, "_bag_group_to_row_", None)
-    if not known or groups is None:
+def _check_groups(est: Any, rows: Rows) -> None:
+    """Refuse new rows whose group is not given or cannot match."""
+    group_col = getattr(est, "group_col", None)
+    if group_col is None:
         return
-    groups = groups[~pd.isna(groups)]
-    if len(groups):
-        check_id_kind(
-            id_kind(list(known)), groups, strict=getattr(est, "strict", True), what="group"
-        )
+    strict = getattr(est, "strict", True)
+    if rows.groups is None:
+        n_new = int(np.count_nonzero(route_ids(_id_map(est), rows.ids) == -1))
+        if n_new:
+            message = (
+                f"X has no column {group_col!r} (group_col), but {n_new} rows are new. If one of "
+                "them belongs to a group of the training data, the general model has seen its "
+                f"group. Add the column {group_col!r}, with missing values for rows without a "
+                "group."
+            )
+            if strict:
+                raise ValueError(message + " Pass strict=False to only warn.")
+            warnings.warn(message, UserWarning, stacklevel=5)
+        return
+    known = getattr(est, "group_to_fold_", None) or getattr(est, "_bag_group_to_row_", None)
+    groups = rows.groups[~pd.isna(rows.groups)]
+    if known and len(groups):
+        check_id_kind(id_kind(list(known)), groups, strict=strict, what="group")
 
 
 def check_ids(est: Any, ids: np.ndarray) -> None:
