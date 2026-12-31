@@ -27,6 +27,7 @@ The sections below have the details.
 
 ### Added
 
+- Polars input: every `fit`, prediction method and helper takes a Polars DataFrame or Series (`X`, `y`, `ids`, `sample_weight`) and gives the same results as pandas input. The frame is converted once where it enters, without pyarrow; dates, datetimes with time zones, categoricals and nulls keep their meaning. `suspicious_rows`, `coverage_curve`, `conditional_coverage` and `leak_check(...).to_frame()` return Polars for Polars input. A `LazyFrame` and nested columns are refused with a clear message. Polars stays optional (`pip install outofsample[polars]`); Polars frames used to be refused
 - `n_jobs` in every wrapper, `OOSPipeline` and `predict_oos`: fits the fold models in threads, with the same results. The default is one after the other
 - `TimeFolds(time_col, n_splits, gap=None, window=None)`, for `cv`: folds in time order. Each row is scored by a model trained on earlier rows only, new rows by the model that fits their time, and rows without earlier data get NaN and a warning. Works in every wrapper except `OOSPUClassifier`. `routing_report` and `last_routing_` have the new entry `n_unscored`
 - `OOSSearch`: grid or random search inside every fold, so that out-of-sample scores include the cost of the search. Reports the honest score next to the usual optimistic one and the parameters of every fold. Works around estimators, calibrated and conformal wrappers and `OOSPipeline`, and as the last step of `OOSPipeline`
@@ -120,7 +121,7 @@ The sections below have the details.
 - An unknown `calibration_method`, and `"venn-abers"` with more than two classes, raise before the models are fitted
 - `get_oos_predictions()` returns a DataFrame with the columns `id`, `fold`, `prediction` and `probability_<class>`, in the order of the training data and with its index. It was a dict of arrays (`ids`, `fold_indices`, `predictions`, `probabilities`), and the base wrappers returned it in fold order, so that it silently did not line up with `y`
 - `cv_results_` of classifiers has `neg_log_loss` and, for binary targets, `roc_auc` by default
-- Clear errors for a missing `estimator`, several group columns, a group splitter without `group_col`, Polars frames and an empty `X`
+- Clear errors for a missing `estimator`, several group columns, a group splitter without `group_col` and an empty `X`
 
 ## 1.1.0 (2026-12-04)
 

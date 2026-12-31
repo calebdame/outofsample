@@ -42,6 +42,7 @@ from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from ._diagnostics import _router
 from ._parallel import run_tasks
+from ._polars import from_pandas, is_polars, to_numpy, to_pandas
 from ._routing import as_id_array
 from ._rows import check_ids, predict_rows, route_rows
 from ._validation import to_dataframe, validate_target
@@ -172,6 +173,7 @@ class LeakReport:
     tolerance: float
     n_rows: int
     details: dict[str, dict[str, Any]] = field(default_factory=dict)
+    polars: bool = field(default=False, repr=False)
 
     @property
     def max_severity(self) -> str | None:
@@ -195,11 +197,14 @@ class LeakReport:
             "details": dict(self.details),
         }
 
-    def to_frame(self) -> pd.DataFrame:
-        """One row per finding (without the evidence dict)."""
+    def to_frame(self) -> Any:
+        """One row per finding (without the evidence dict); Polars for Polars input."""
         columns = ["check", "severity", "proven", "effect", "effect_low", "p_value", "summary"]
         rows = [[getattr(f, c) for c in columns] for f in self.findings]
-        return pd.DataFrame(rows, columns=columns)
+        frame = pd.DataFrame(rows, columns=columns)
+        if self.polars:
+            return from_pandas(frame)
+        return frame
 
     def __str__(self) -> str:
         counts = [f"{len(self.by_severity(s))} {s}" for s in SEVERITIES if self.by_severity(s)]
@@ -1371,6 +1376,9 @@ def leak_check(
     if not isinstance(cv, (int, np.integer)) or cv < 2:
         raise ValueError("cv must be an integer of at least 2")
 
+    # Polars input is converted once, here
+    from_polars = is_polars(X)
+    X, ids = to_pandas(X), to_numpy(ids)
     y_arr = validate_target(y)
     if y_arr.ndim != 1:
         raise ValueError("leak_check needs a target with one column")
@@ -1825,6 +1833,7 @@ def leak_check(
         tolerance=tolerance,
         n_rows=n,
         details=details,
+        polars=from_polars,
     )
     if strict and report.max_severity == "high":
         raise ValueError("leak_check found high-severity problems:\n" + str(report))

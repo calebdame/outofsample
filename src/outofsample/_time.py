@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._polars import to_pandas
 from ._routing import id_keys, unit_codes
 
 #: Fold number of rows without an out-of-sample score
@@ -105,6 +106,7 @@ class TimeFolds:
             y: Ignored.
             groups: Optional group of every row.
         """
+        X = to_pandas(X)
         if not isinstance(X, pd.DataFrame) or self.time_col not in X.columns:
             raise ValueError(f"time_col {self.time_col!r} not found in X; X must be a DataFrame")
         splits, _plan = plan_folds(self, X[self.time_col], np.arange(len(X)), groups)

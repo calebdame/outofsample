@@ -272,7 +272,11 @@ def test_constraint():
 
 def test_constraint_that_no_cutoff_meets():
     X, y = _data(n=600, sep=0.1)
-    model = OOSThresholdClassifier(_logreg(), scoring="recall", constraint=("precision", 0.999))
+    # A fixed seed: with random folds, about 1 run in 20 puts a positive row on top,
+    # which reaches the precision at a cutoff with one row
+    model = OOSThresholdClassifier(
+        _logreg(), scoring="recall", constraint=("precision", 0.999), random_state=0
+    )
     with pytest.raises(ValueError, match=r"No cutoff reaches precision >= 0\.999"):
         model.fit(X, y)
     assert not model.__sklearn_is_fitted__()

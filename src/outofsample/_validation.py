@@ -16,6 +16,7 @@ import pandas as pd
 from scipy import sparse
 from sklearn.exceptions import DataConversionWarning
 
+from ._polars import is_polars, to_pandas
 from ._routing import as_id_array
 
 
@@ -119,7 +120,8 @@ def to_dataframe(X: Any) -> pd.DataFrame:
     """Convert input to a pandas DataFrame.
 
     Avoids copying if X is already a DataFrame. For numpy arrays, uses
-    zero-copy wrapping. For other iterables, materializes into a DataFrame.
+    zero-copy wrapping. A Polars DataFrame is converted column by column.
+    For other iterables, materializes into a DataFrame.
 
     Args:
         X: Input data to convert.
@@ -129,13 +131,13 @@ def to_dataframe(X: Any) -> pd.DataFrame:
 
     Raises:
         TypeError: If X cannot be converted to a DataFrame, or is sparse or
-            a Polars frame.
+            a Polars LazyFrame.
         ValueError: If X is one-dimensional.
     """
     if isinstance(X, pd.DataFrame):
         return X
-    if type(X).__module__.partition(".")[0] == "polars":
-        raise TypeError("Polars input is not supported. Use X.to_pandas().")
+    if is_polars(X):
+        return to_pandas(X)
     if sparse.issparse(X):
         raise TypeError(
             "Sparse X is not supported, dense data is required. Use X.toarray(), or "
@@ -205,6 +207,7 @@ def slice_fit_params(
         return fit_params
     sliced: dict[str, Any] = {}
     for key, value in fit_params.items():
+        value = to_pandas(value)
         if (
             isinstance(value, (np.ndarray, pd.Series, pd.DataFrame, list, tuple))
             and len(value) == n_samples
@@ -239,6 +242,7 @@ def validate_target(y: Any, *, single_output_for: str | None = None) -> np.ndarr
     """
     if y is None:
         raise ValueError("fit requires y to be passed, but the target y is None")
+    y = to_pandas(y)
     y_arr = y.to_numpy() if isinstance(y, (pd.Series, pd.DataFrame)) else np.asarray(y)
     if y_arr.ndim == 2 and y_arr.shape[1] == 1:
         warnings.warn(

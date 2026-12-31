@@ -18,6 +18,7 @@ import pandas as pd
 from ._diagnostics import routing_report
 from ._estimators import _OOSBase
 from ._metrics import compute_fold_metrics, resolve_scoring
+from ._polars import to_numpy, to_pandas
 from ._rows import predict_rows
 from ._suspicious import suspicious_rows
 from ._validation import validate_target
@@ -170,6 +171,8 @@ def model_report(
     independent. Rows without an out-of-sample score (first block of
     time-based folds) are left out of every part and counted in ``routing``.
     """
+    # Polars input is converted once, here
+    X, ids = to_pandas(X), to_numpy(ids)
     routing = routing_report(model, X, ids=ids)
     y_arr = validate_target(y)
     n_rows = routing["n_rows"]

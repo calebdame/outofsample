@@ -31,6 +31,32 @@ model = OOSClassifier(RandomForestClassifier(), id_col=None, cv=5).fit(X, y)
 model.score(X, y)                    # about 0.96, not 1.0
 ```
 
+## Polars
+
+Every `fit`, every prediction method and every helper that takes a pandas DataFrame or Series also takes a Polars DataFrame or Series (`X`, `y`, `ids`, `sample_weight`). Polars is optional; `pip install outofsample[polars]` adds it, and pyarrow is not needed.
+
+```python
+import polars as pl
+from outofsample import OOSClassifier
+
+X = pl.read_parquet("train.parquet")
+model = OOSClassifier(estimator, id_col="customer_id").fit(X.drop("churned"), X["churned"])
+model.predict_proba(X.drop("churned"))   # numpy array, as for pandas
+```
+
+A Polars frame is converted to pandas once, where it enters; the estimators you wrap get pandas frames with the same column names, and the results equal those for pandas input to the last digit. One million rows with 20 float columns take about 0.25 s and one more copy of the data.
+
+| Polars | Becomes |
+|---|---|
+| Integers, floats, booleans | The same numbers; integers with nulls become floats with NaN, as in pandas |
+| `Date`, `Datetime` (with unit and time zone), `Duration` | `datetime64` / `timedelta64`; a date is midnight. Dates and datetimes match pandas ones as IDs and in `TimeFolds` |
+| `String` | `object` with `None` for nulls |
+| `Categorical`, `Enum` | pandas categorical with the same categories |
+| `List`, `Struct`, `Array`, `Object` | Refused with the column name |
+| `LazyFrame` | Refused: call `.collect()` first |
+
+What comes back: predictions are numpy arrays, as for pandas. Functions that get a frame and return a table return Polars for Polars input: `suspicious_rows` (the row position is the column `row`, since Polars has no index), `coverage_curve`, `conditional_coverage` and `leak_check(...).to_frame()`. Tables read from a fitted model without passing data (`get_oos_predictions()`, `OOSSearch.summary()`) are pandas; `pl.from_pandas` converts them. Polars rows have no index, so name an ID column, pass `ids`, or let the rows be recognised by their content (`id_col=None`).
+
 ## How It Works
 
 Trains K fold models. Each row is predicted by the fold model that held it out. A general model trained on all data handles unseen IDs. With `group_col`, a new row of a known group is also scored by the fold model that held the group out, because every other model has seen the group.
