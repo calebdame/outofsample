@@ -28,6 +28,7 @@ def predict_oos(
     verbose: int = 0,
     group_col: str | None = None,
     strict: bool = True,
+    n_jobs: int | None = None,
 ) -> dict[str, Any]:
     """Fit and return out-of-sample predictions in one call.
 
@@ -49,6 +50,7 @@ def predict_oos(
         group_col: Column name for group-aware fold splitting.
         strict: Raise instead of warn when the CV splitter breaks the
             out-of-sample guarantee or a metric name is unknown.
+        n_jobs: Number of folds fitted at the same time, in threads.
 
     Returns:
         Dict with the following keys, all in **original row order**
@@ -82,6 +84,7 @@ def predict_oos(
         verbose=verbose,
         group_col=group_col,
         strict=strict,
+        n_jobs=n_jobs,
     )
     wrapper.fit(X, y, ids=ids)
 

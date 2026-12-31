@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import numpy as np
@@ -47,8 +48,19 @@ def merge_sample_weight(fit_params: dict[str, Any], sample_weight: Any | None) -
     return {**fit_params, "sample_weight": np.asarray(sample_weight)}
 
 
+def add_new_parameters(estimator: Any) -> None:
+    """Give a model pickled by an earlier version the parameters added since then."""
+    for name, parameter in inspect.signature(type(estimator).__init__).parameters.items():
+        if parameter.default is not parameter.empty and name not in vars(estimator):
+            setattr(estimator, name, parameter.default)
+
+
 class WrapperTagsMixin(BaseEstimator):
     """Take the scikit-learn tags that depend on the wrapped estimator from it."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        add_new_parameters(self)
 
     def _wrapped_estimators(self) -> list[Any]:
         return [getattr(self, "estimator", None)]

@@ -70,3 +70,13 @@ def _rows(index: Any) -> np.ndarray:
     """Row numbers from row numbers or a boolean mask."""
     index = np.asarray(index)
     return np.flatnonzero(index) if index.dtype.kind == "b" else index
+
+
+def list_splits(splitter: Any, X: Any, y: Any, groups: Any) -> list[tuple[np.ndarray, np.ndarray]]:
+    """All splits; ``groups`` is passed only when there are some.
+
+    Splitters of other packages may not have a ``groups`` argument.
+    """
+    if groups is None:
+        return list(splitter.split(X, y))
+    return list(splitter.split(X, y, groups=groups))

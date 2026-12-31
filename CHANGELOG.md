@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `n_jobs` in every wrapper, `OOSPipeline` and `predict_oos`: fits the fold models in threads, with the same results. The default is one after the other
+
 ### Fixed
 
 - Datetime IDs always match themselves. With `datetime64[ns]` IDs (the default in pandas 2) every training row was silently scored by the general model, i.e. in-sample; the same happened when the unit or type changed between `fit` and `predict` (`ns` vs `us`, `date` vs `datetime`). All wrappers now normalize IDs with one shared function: dates and datetimes match by value in any unit, time-zone-aware datetimes match by instant. Models saved by earlier versions are corrected when they are loaded
@@ -53,6 +57,7 @@
 - `scoring="log_loss"` reports the log loss itself, not its negative (use `"neg_log_loss"` for that)
 - With explicit `ids=`, a column named `id_col` in `X` is dropped and not used as a feature
 - Faster, with the same results: Venn-ABERS prediction (a lookup table built in `fit`; 1 million rows took 20 s and take 0.3 s), CV+ intervals (a search over sorted residuals), `coverage_curve` (the models predict once for all alphas), nested stacking (half as many inner fits), sub-fold routing, checks of string IDs, and precision, recall and F1. Calibrated and conformal models with integer `calibration_cv`/`conformal_cv` are smaller on disk. Files from 1.1.0 can still be read
+- A splitter that breaks the out-of-sample guarantee is refused before any model is trained, not after
 
 ## 1.1.0 (2026-12-04)
 

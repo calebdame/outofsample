@@ -57,6 +57,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         random_state: Seed for fold splitting.
         stratified: Use StratifiedKFold for binary classification.
         verbose: Verbosity level.
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other.
         scoring: Metrics to compute on OOS folds.
         calibration_method: Calibration algorithm. One of:
             - ``"beta"`` — Beta calibration: logistic regression without
@@ -117,6 +119,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         hybrid_cv_cal: int = 2,
         group_col: str | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the calibrated OOS classifier.
 
@@ -152,6 +155,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         self.hybrid_cv_cal = hybrid_cv_cal
         self.group_col = group_col
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_classifier_") and self.oos_classifier_.__sklearn_is_fitted__()
@@ -227,6 +231,7 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
             scoring=self.scoring,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
 

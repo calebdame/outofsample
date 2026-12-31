@@ -90,6 +90,8 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         random_state: Seed for fold splitting and the randomized scores.
         stratified: Stratified folds (see ``OOSClassifier``).
         verbose: Verbosity level.
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other.
         scoring: Metrics computed on the OOS folds.
         alpha: Miscoverage rate. Default 0.1: sets contain the true label
             for at least 90% of rows.
@@ -153,6 +155,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         mondrian: str | None = None,
         group_col: str | None = None,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         """Initialize the conformal classifier. See the class docstring."""
         self.estimator = estimator
@@ -171,6 +174,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         self.mondrian = mondrian
         self.group_col = group_col
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_classifier_") and self.oos_classifier_.__sklearn_is_fitted__()
@@ -270,6 +274,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
             scoring=self.scoring,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
         if not hasattr(self.oos_classifier_.general_model_, "predict_proba"):
