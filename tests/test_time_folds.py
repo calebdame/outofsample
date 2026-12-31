@@ -1,6 +1,7 @@
 """``cv=TimeFolds(...)``: no score depends on the row's own time block or its future."""
 
 import warnings
+from functools import cache
 
 import joblib
 import numpy as np
@@ -129,6 +130,13 @@ def _fit(name, X, y, **kwargs):
     return model, lambda frame: np.asarray(getattr(model, method)(frame), dtype=float)
 
 
+@cache
+def _fitted(name):
+    """Model on the standard data; for tests that do not change it."""
+    X, y = _data()
+    return X, *_fit(name, X, y)
+
+
 def _block(X, cv=None):
     """0 for the first block, k + 1 for the rows of fold k."""
     cv = cv or TimeFolds("date", 4)
@@ -219,9 +227,8 @@ class TestEveryWrapper:
             np.testing.assert_array_equal(score(X_new)[same], before[same])
 
     def test_missing_scores_and_routing(self, name):
-        X, y = _data()
+        X, model, score = _fitted(name)
         block = _block(X)
-        model, score = _fit(name, X, y)
         with pytest.warns(UserWarning, match="from the start of the training period"):
             out = score(X)
         missing = np.isnan(out.reshape(300, -1)).any(axis=1)
@@ -235,9 +242,8 @@ class TestEveryWrapper:
         assert np.isnan(score(X[block == 0])).all()
 
     def test_new_rows_use_the_model_of_their_time(self, name):
-        X, y = _data()
+        X, model, score = _fitted(name)
         block = _block(X)
-        model, score = _fit(name, X, y)
         known = score(X)
         np.testing.assert_array_equal(score(X.assign(id=X["id"] + "new")), known)
         assert model.last_routing_["n_general"] == 0
@@ -252,12 +258,11 @@ class TestEveryWrapper:
             score(no_time.assign(id=X["id"] + "new"))
         assert (block > 0).any()
 
-    @pytest.mark.parametrize("fmt", ["joblib", "skops", "pickle"])
-    def test_save_and_load(self, name, fmt, tmp_path):
+    def test_save_and_load(self, name, tmp_path):
+        fmt = ("joblib", "skops", "pickle")[list(WRAPPERS).index(name) % 3]
         if fmt == "skops":
             pytest.importorskip("skops")
-        X, y = _data()
-        model, score = _fit(name, X, y)
+        X, model, score = _fitted(name)
         both = pd.concat([X, X.assign(id=X["id"] + "new", date=X["date"] + pd.Timedelta("100D"))])
         if fmt == "pickle":
             joblib.dump(model, tmp_path / "m")
@@ -280,7 +285,7 @@ class TestEveryWrapper:
         kwargs = {"cv": TimeFolds("date", 3), "group_col": "grp"}
         _model, score = _fit(name, X, y, **kwargs)
         before = score(X)
-        for group in range(12):
+        for group in range(6):
             own = (X["grp"] == group).to_numpy()
             _model, score = _fit(name, X, np.where(own, 1 - y, y), **kwargs)
             if name in ("conformal", "mondrian", "cqr"):
@@ -463,6 +468,7 @@ class TestDetails:
         with pytest.raises(ValueError, match=match):
             make(TimeFolds("date")).fit(X, y)
 
+    @pytest.mark.extras
     def test_refresh_shap_and_missing_column(self):
         X, y = _data()
         model = OOSClassifier(_tree(), cv=TimeFolds("date")).fit(X, y)

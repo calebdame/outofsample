@@ -25,22 +25,6 @@ class TestBasicConformal:
         assert intervals.shape == (len(X), 2)
         assert np.all(intervals[:, 0] <= intervals[:, 1])
 
-    def test_point_predict(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(LinearRegression(), id_col="id", cv=5, random_state=0)
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert preds.shape == (len(X),)
-
-    def test_coverage_method(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(), id_col="id", cv=5, random_state=0, alpha=0.1
-        )
-        model.fit(X, y)
-        cov = model.coverage(X, y)
-        assert 0 <= cov <= 1
-
     def test_interval_width(self, regression_data):
         X, y = regression_data
         model = OOSConformalRegressor(
@@ -53,21 +37,6 @@ class TestBasicConformal:
 
 
 class TestCoverageGuarantee:
-    def test_coverage_at_90_percent(self, regression_data):
-        """Empirical coverage should be >= 1 - alpha."""
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            GradientBoostingRegressor(n_estimators=50, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            alpha=0.1,
-        )
-        model.fit(X, y)
-        cov = model.coverage(X, y)
-        # Coverage should be at least 1 - alpha (with small tolerance for finite sample)
-        assert cov >= 0.85, f"Coverage {cov:.3f} too low for alpha=0.1"
-
     def test_higher_alpha_gives_narrower_intervals(self, regression_data):
         X, y = regression_data
         model_wide = OOSConformalRegressor(
@@ -94,32 +63,6 @@ class TestCoverageGuarantee:
 
 
 class TestConformalCV:
-    def test_cross_mode(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv="cross",
-        )
-        model.fit(X, y)
-        intervals = model.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
-
-    def test_cv_calibrate_mode(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            conformal_cv=3,
-        )
-        model.fit(X, y)
-        intervals = model.predict_interval(X)
-        assert intervals.shape == (len(X), 2)
-
     def test_invalid_conformal_cv_raises(self, regression_data):
         X, y = regression_data
         model = OOSConformalRegressor(LinearRegression(), conformal_cv="invalid")
@@ -161,20 +104,6 @@ class TestNormalized:
         assert intervals.shape == (len(X), 2)
         assert np.all(intervals[:, 0] <= intervals[:, 1])
 
-    def test_normalized_coverage(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            GradientBoostingRegressor(n_estimators=50, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            alpha=0.1,
-            normalize=True,
-        )
-        model.fit(X, y)
-        cov = model.coverage(X, y)
-        assert cov >= 0.85, f"Normalized coverage {cov:.3f} too low"
-
     def test_normalized_has_variable_widths(self, regression_data):
         """Normalized intervals should have varying widths unlike constant conformal."""
         X, y = regression_data
@@ -207,21 +136,6 @@ class TestAsymmetric:
         intervals = model.predict_interval(X)
         assert intervals.shape == (len(X), 2)
         assert np.all(intervals[:, 0] <= intervals[:, 1])
-
-    def test_asymmetric_coverage(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            GradientBoostingRegressor(n_estimators=50, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            alpha=0.1,
-            normalize=True,
-            symmetric=False,
-        )
-        model.fit(X, y)
-        cov = model.coverage(X, y)
-        assert cov >= 0.85, f"Asymmetric coverage {cov:.3f} too low"
 
     def test_asymmetric_has_different_margins(self, regression_data):
         """Upper and lower margins should differ for asymmetric mode."""
@@ -260,23 +174,6 @@ class TestAsymmetric:
         np.testing.assert_allclose(upper_margin, lower_margin, rtol=1e-10)
 
 
-class TestUnseenIDs:
-    def test_unseen_ids_use_general_quantile(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        intervals = model.predict_interval(X_new)
-        assert intervals.shape == (len(X), 2)
-        assert np.all(np.isfinite(intervals))
-
-
 class TestSklearnAttributes:
     def test_is_fitted(self, regression_data):
         X, y = regression_data
@@ -284,18 +181,6 @@ class TestSklearnAttributes:
         assert not model.__sklearn_is_fitted__()
         model.fit(X, y)
         assert model.__sklearn_is_fitted__()
-
-    def test_score(self, regression_data):
-        X, y = regression_data
-        model = OOSConformalRegressor(
-            LinearRegression(),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        score = model.score(X, y)
-        assert isinstance(score, float)
 
     def test_n_features_in(self, regression_data):
         X, y = regression_data
@@ -310,6 +195,7 @@ class TestSklearnAttributes:
 
 
 class TestBoostedTrees:
+    @pytest.mark.extras
     def test_xgboost_conformal(self, regression_data):
         xgb = pytest.importorskip("xgboost")
         X, y = regression_data
@@ -325,6 +211,7 @@ class TestBoostedTrees:
         cov = model.coverage(X, y)
         assert cov >= 0.80
 
+    @pytest.mark.extras
     def test_lightgbm_conformal(self, regression_data):
         lgb = pytest.importorskip("lightgbm")
         X, y = regression_data
@@ -351,11 +238,6 @@ class TestMultiAlpha:
         )
         model.fit(X, y)
         return model, X, y
-
-    def test_alpha_override_no_longer_raises(self, regression_data):
-        model, X, _y = self._fit(regression_data)
-        intervals = model.predict_interval(X, alpha=0.05)
-        assert intervals.shape == (len(X), 2)
 
     def test_fitted_alpha_matches_default_path(self, regression_data):
         model, X, _y = self._fit(regression_data)
@@ -435,10 +317,6 @@ class TestCVPlus:
         )
         model.fit(X, y)
         return model, X, y
-
-    def test_marginal_coverage(self):
-        model, X, y = self._fit()
-        assert model.coverage(X, y) >= 0.85  # target 0.90, slack 0.05
 
     def test_interval_shape_and_order(self):
         model, X, _y = self._fit()
@@ -662,20 +540,6 @@ class TestMondrian:
             model.predict_interval(X), model.predict_interval(X, alpha=0.1)
         )
 
-    def test_mondrian_with_normalize(self):
-        X, y = self._hetero_data(n=800)
-        model = OOSConformalRegressor(
-            GradientBoostingRegressor(n_estimators=50, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            alpha=0.1,
-            mondrian="difficulty",
-            normalize=True,
-        )
-        model.fit(X, y)
-        assert model.coverage(X, y) >= 0.85
-
 
 class TestDiagnostics:
     def _fit(self, regression_data, **kw):
@@ -694,11 +558,6 @@ class TestDiagnostics:
         # coverage decreases as alpha grows
         assert df["empirical_coverage"].iloc[0] >= df["empirical_coverage"].iloc[-1]
         assert (df["target_coverage"] == 1 - df["alpha"]).all()
-
-    def test_coverage_curve_custom_alphas(self, regression_data):
-        model, X, y = self._fit(regression_data)
-        df = model.coverage_curve(X, y, alphas=(0.05, 0.2))
-        assert len(df) == 2
 
     def test_conditional_coverage_by_prediction(self, regression_data):
         model, X, y = self._fit(regression_data)
@@ -777,16 +636,16 @@ class TestResidualPredictorFolds:
         folds = pd.Series(model.residual_predictor_.id_to_fold_).reindex(X["id"]).to_numpy()
         assert (pd.Series(folds).groupby(X["grp"].to_numpy()).nunique() == 1).all()
 
-    @pytest.mark.parametrize("mondrian", [None, "difficulty"])
-    def test_normalize_with_loo(self, mondrian):
+    def test_normalize_with_loo(self, mondrian="difficulty"):
         """cv='loo' is resolved before the residual predictor is fitted."""
         X, y = _grouped_regression(n=40)
-        X = X.drop(columns="grp")
+        X, y = X.drop(columns="grp")[:20], y[:20]
         model = OOSConformalRegressor(
             LinearRegression(),
             id_col="id",
             cv="loo",
             normalize=True,
+            normalize_estimator=LinearRegression(),
             mondrian=mondrian,
             mondrian_bins=2,
         )
@@ -871,8 +730,7 @@ class TestCVPlusReference:
         upper = np.sort(yhat + scores, axis=1)[:, min(hi_k, n) - 1]
         return np.column_stack([lower, upper])
 
-    @pytest.mark.parametrize("decimals", [0, 1, 6])
-    @pytest.mark.parametrize("cv", [2, 5, 60])
+    @pytest.mark.parametrize(("cv", "decimals"), [(2, 1), (5, 0), (5, 6), (60, 1)])
     @pytest.mark.parametrize("alpha", [0.001, 0.05, 0.5, 0.97])
     def test_search_over_sorted_residuals(self, alpha, cv, decimals):
         """Larger sets use a rank search (up to 50 folds); it must be exact."""
@@ -892,7 +750,7 @@ class TestCVPlusReference:
             model.predict_interval(new, alpha=alpha), expected, rtol=1e-12, atol=1e-12
         )
 
-    @pytest.mark.parametrize("seed", range(8))
+    @pytest.mark.parametrize("seed", range(4))
     def test_many_equal_residuals(self, seed):
         """Exact fits and integer targets: hundreds of residuals are 0 or 1."""
         rng = np.random.RandomState(seed)

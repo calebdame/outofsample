@@ -16,6 +16,7 @@ from outofsample import (
     save_model,
 )
 from outofsample._cqr import _quantile_params
+from outofsample._intervals import conformal_quantile
 
 
 def _hetero(n, seed, id_offset=0):
@@ -69,7 +70,14 @@ class TestCoverage:
         X_new, y_new, _ = _hetero(4000, 6, id_offset=10**6)
         assert 0.87 <= model.coverage(X_new, y_new) <= 0.96
         assert model.conformal_scores_ is None
-        assert len(model.lower_quantiles_) == 5
+        # Each end has its own margin, from the scores of its own side
+        lower, upper = model.predict_interval(X_new).T
+        q_lo, q_hi = (m.predict(X_new) for m in (model.lower_regressor_, model.upper_regressor_))
+        for margin, scores in (
+            (q_lo - lower, model.lower_scores_),
+            (upper - q_hi, model.upper_scores_),
+        ):
+            np.testing.assert_allclose(np.median(margin), conformal_quantile(scores, 0.05))
 
     def test_predict_is_interval_midpoint(self, fitted):
         model, X, _ = fitted
@@ -133,6 +141,7 @@ class TestConfiguration:
         }
         clone(pipe).set_params(**params)
 
+    @pytest.mark.extras
     def test_lightgbm_params(self):
         lgb = pytest.importorskip("lightgbm")
         params = _quantile_params(lgb.LGBMRegressor(), 0.05, "auto")

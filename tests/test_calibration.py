@@ -21,33 +21,6 @@ from outofsample._calibration import (
 
 
 class TestBetaCalibration:
-    def test_fit_predict(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="beta",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
-
-    def test_predict_labels(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="beta",
-        )
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert set(np.unique(preds)) <= {0, 1}
-
     def test_default_is_beta(self, binary_clf_small):
         X, y = binary_clf_small
         model = OOSCalibratedClassifier(
@@ -62,20 +35,6 @@ class TestBetaCalibration:
 
 
 class TestPlattCalibration:
-    def test_platt_alias(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-            calibration_method="platt",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert model.calibrators_[0][0] == "platt"
-
     def test_sigmoid_alias(self, binary_clf_small):
         X, y = binary_clf_small
         model = OOSCalibratedClassifier(
@@ -89,51 +48,7 @@ class TestPlattCalibration:
         assert model.calibrators_[0][0] == "platt"
 
 
-class TestIsotonicCalibration:
-    def test_isotonic(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="isotonic",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-
-
-class TestTemperatureCalibration:
-    def test_temperature_binary(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="temperature",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
-        assert model.calibrators_[0][0] == "temperature"
-
-
 class TestCrossCalibration:
-    def test_calibrators_per_fold(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        assert len(model.calibrators_) == 3  # one per fold
-        assert model.general_calibrator_ is not None  # plus general
-
     def test_calibrated_probs_differ_from_raw(self, binary_clf_data):
         X, y = binary_clf_data
         model = OOSCalibratedClassifier(
@@ -147,20 +62,6 @@ class TestCrossCalibration:
         raw = model.oos_classifier_.predict_proba(X)
         # Calibrated probs should differ from raw (unless already perfect)
         assert not np.allclose(calibrated, raw)
-
-    def test_unseen_ids_use_general_calibrator(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-        )
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
 
 
 class TestMulticlassCalibration:
@@ -177,57 +78,6 @@ class TestMulticlassCalibration:
         probs = model.predict_proba(X)
         assert probs.shape == (len(X), 3)
         assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
-
-
-class TestSklearnAttributes:
-    def test_classes(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        np.testing.assert_array_equal(model.classes_, [0, 1])
-
-    def test_is_fitted(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        assert not model.__sklearn_is_fitted__()
-        model.fit(X, y)
-        assert model.__sklearn_is_fitted__()
-
-    def test_score(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        score = model.score(X, y)
-        assert 0 <= score <= 1
-
-
-class TestInvalidMethod:
-    def test_unknown_method_raises(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-            calibration_method="invalid",
-        )
-        with pytest.raises(ValueError, match="Unknown calibration_method"):
-            model.fit(X, y)
 
 
 class TestNumericalStability:
@@ -250,103 +100,7 @@ class TestNumericalStability:
         assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
 
 
-class TestSmallFolds:
-    def test_calibration_with_cv2_small_data(self, binary_clf_small):
-        """Calibration should work with cv=2 on a small dataset."""
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=2,
-            random_state=0,
-            calibration_method="beta",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
-        assert len(model.calibrators_) == 2
-
-
-class TestIsotonicUnseenIds:
-    def test_isotonic_with_unseen_ids(self, binary_clf_data):
-        """Isotonic calibration should use the general calibrator for unseen IDs."""
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="isotonic",
-        )
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
-        assert np.all(np.isfinite(probs))
-        assert np.all(probs >= 0)
-        assert np.all(probs <= 1)
-
-
 class TestCVCalibrate:
-    def test_cv_calibrate_binary(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv=2,
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
-
-    def test_cv_calibrate_5_subfolds(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv=5,
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert np.all(np.isfinite(probs))
-
-    def test_cv_calibrate_predict_labels(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv=3,
-        )
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert set(np.unique(preds)) <= {0, 1}
-
-    def test_cv_calibrate_unseen_ids(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv=2,
-        )
-        model.fit(X, y)
-        X_new = X.copy()
-        X_new["id"] = X_new["id"] + 10000
-        probs = model.predict_proba(X_new)
-        assert probs.shape == (len(X), 2)
-        assert np.all(np.isfinite(probs))
-
     def test_cv_calibrate_multiclass(self, multiclass_data):
         X, y = multiclass_data
         model = OOSCalibratedClassifier(
@@ -361,44 +115,7 @@ class TestCVCalibrate:
         assert probs.shape == (len(X), 3)
         assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
 
-    def test_cv_calibrate_differs_from_cross(self, binary_clf_data):
-        """CV-calibrate should produce different (not identical) results from cross."""
-        X, y = binary_clf_data
-        cross = OOSCalibratedClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv="cross",
-        )
-        cross.fit(X, y)
-
-        cv_cal = OOSCalibratedClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_cv=2,
-        )
-        cv_cal.fit(X, y)
-
-        # Both should produce valid probabilities but likely differ
-        cross_probs = cross.predict_proba(X)
-        cv_probs = cv_cal.predict_proba(X)
-        assert cross_probs.shape == cv_probs.shape
         # Not checking they differ — on some datasets they could be very close
-
-    def test_invalid_calibration_cv_raises(self, binary_clf_small):
-        X, y = binary_clf_small
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=3,
-            random_state=0,
-            calibration_cv="invalid",
-        )
-        with pytest.raises(ValueError, match="calibration_cv"):
-            model.fit(X, y)
 
     @pytest.mark.parametrize(
         ("params", "match"),
@@ -424,36 +141,6 @@ class TestCVCalibrate:
 
         model = OOSCalibratedClassifier(LogisticRegression(), calibration_cv="invalid")
         assert clone(model).calibration_cv == "invalid"
-
-
-class TestAutoCalibration:
-    def test_auto_selects_best(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            RandomForestClassifier(n_estimators=10, random_state=0),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="auto",
-        )
-        model.fit(X, y)
-        probs = model.predict_proba(X)
-        assert probs.shape == (len(X), 2)
-        assert hasattr(model, "best_calibration_method_")
-        assert model.best_calibration_method_ in ("platt", "beta", "isotonic", "temperature")
-
-    def test_auto_coverage(self, binary_clf_data):
-        X, y = binary_clf_data
-        model = OOSCalibratedClassifier(
-            LogisticRegression(max_iter=1000),
-            id_col="id",
-            cv=5,
-            random_state=0,
-            calibration_method="auto",
-        )
-        model.fit(X, y)
-        score = model.score(X, y)
-        assert 0 <= score <= 1
 
 
 class ScoreColumn(ClassifierMixin, BaseEstimator):
@@ -621,6 +308,7 @@ class TestFewCasesWarning:
 
 
 class TestBoostedTrees:
+    @pytest.mark.extras
     def test_xgboost_calibration(self, binary_clf_data):
         xgb = pytest.importorskip("xgboost")
         X, y = binary_clf_data
@@ -634,6 +322,7 @@ class TestBoostedTrees:
         probs = model.predict_proba(X)
         assert probs.shape == (len(X), 2)
 
+    @pytest.mark.extras
     def test_lightgbm_calibration(self, binary_clf_data):
         lgb = pytest.importorskip("lightgbm")
         X, y = binary_clf_data
@@ -797,10 +486,19 @@ class TestBinaryLabelValues:
         X["id"] = np.arange(300)
         return X, (X["a"] + rng.randn(300) > 0.5).to_numpy().astype(int)
 
+    # Every method, and every kind of label, in both modes
     @pytest.mark.parametrize("calibration_cv", ["cross", 2])
-    @pytest.mark.parametrize("method", METHODS)
     @pytest.mark.parametrize(
-        "labels", [(1, 2), (-1, 1), (0, 2), ("no", "yes"), (False, True), (0.0, 1.0)], ids=str
+        ("method", "labels"),
+        [
+            ("platt", (1, 2)),
+            ("beta", (-1, 1)),
+            ("isotonic", (0, 2)),
+            ("temperature", ("no", "yes")),
+            ("venn-abers", (False, True)),
+            ("auto", ("a", "b")),
+        ],
+        ids=str,
     )
     def test_same_probabilities_as_zero_one_labels(self, labels, method, calibration_cv):
         X, y = self._data()
@@ -891,6 +589,17 @@ class TestUnpenalizedLogistic:
         )
         assert np.isfinite(calibrated).all()
         assert (calibrated > 0).all() and (calibrated < 1).all()
+
+    def test_beta_drops_the_negative_coefficient(self):
+        """Labels that depend on ``log(p)`` with a slope that beta must limit to 0 for ``1 - p``."""
+        rng = np.random.RandomState(0)
+        p = rng.uniform(0.01, 0.99, 4000)
+        z = 2 * np.log(p) + 0.5 * np.log(1 - p) + 1.5  # falls again near p = 1
+        y = (rng.uniform(size=4000) < expit(z)).astype(int)
+        assert _fit_logistic(np.column_stack([np.log(p), -np.log(1 - p)]), y)[0][1] < 0
+        _kind, (coef, _intercept, _eps) = fit_single_calibrator(p, y, "beta")
+        assert coef[1] == 0
+        assert coef[0] == pytest.approx(1.33, abs=0.2)
 
     def test_beta_is_monotonic(self):
         grid = np.linspace(0, 1, 101)

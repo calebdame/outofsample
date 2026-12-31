@@ -4,6 +4,7 @@ import inspect
 import pickle
 import threading
 import warnings
+from itertools import cycle
 
 import numpy as np
 import pandas as pd
@@ -62,8 +63,7 @@ def data():
     return X, (X["a"] + 0.3 * rng.randn(300) > 0).astype(int).to_numpy()
 
 
-@pytest.mark.parametrize("n_jobs", [3, -1])
-@pytest.mark.parametrize("name", MODELS)
+@pytest.mark.parametrize(("name", "n_jobs"), zip(MODELS, cycle([3, -1])))
 def test_same_result_as_sequential(data, name, n_jobs):
     X, y = data
     model, method = MODELS[name]

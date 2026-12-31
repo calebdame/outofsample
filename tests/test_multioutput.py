@@ -9,32 +9,6 @@ from outofsample import OOSClassifier
 
 
 class TestMultiOutputClassifier:
-    def test_multioutput_classifier_fit_predict(self):
-        rng = np.random.RandomState(42)
-        n = 60
-        X = pd.DataFrame(
-            {
-                "id": np.arange(n),
-                "feat1": rng.randn(n),
-                "feat2": rng.randn(n),
-            }
-        )
-        y = np.column_stack(
-            [
-                (X["feat1"] > 0).astype(int).values,
-                (X["feat2"] > 0).astype(int).values,
-            ]
-        )
-        model = OOSClassifier(
-            MultiOutputClassifier(LogisticRegression(max_iter=1000)),
-            id_col="id",
-            cv=3,
-            random_state=0,
-        )
-        model.fit(X, y)
-        preds = model.predict(X)
-        assert preds.shape == (n, 2)
-
     def test_multioutput_predict_proba(self):
         rng = np.random.RandomState(42)
         n = 60

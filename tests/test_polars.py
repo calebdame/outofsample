@@ -16,6 +16,7 @@ import outofsample as oos
 from outofsample._polars import from_pandas, to_pandas
 
 pl = pytest.importorskip("polars")
+pytestmark = pytest.mark.extras
 
 N = 120
 

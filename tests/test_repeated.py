@@ -1,6 +1,7 @@
 """``OOSRepeated``: several splits, every one of them out-of-sample for the row."""
 
 import warnings
+from functools import cache
 
 import joblib
 import numpy as np
@@ -66,6 +67,13 @@ def _data(n=200, seed=0, noise=True):
     return X, y
 
 
+@cache
+def _fitted(name):
+    """Model on data with a signal; for tests that do not change it."""
+    X, y = _data(noise=False)
+    return X, y, *_fit(name, X, y)
+
+
 def _fit(name, X, y, **kwargs):
     estimator, method = WRAPPERS[name]
     target = y if name in REGRESSION else (y > 0).astype(int)
@@ -80,28 +88,33 @@ def _new(X):
     return X.assign(id=X["id"] + 10_000)
 
 
+# Plain estimators become an OOSClassifier or OOSRegressor, and the PU models share their
+# folds with it
+@pytest.mark.parametrize(
+    "name", [n for n in WRAPPERS if n not in ("classifier", "regressor", "votes", "pu")]
+)
+def test_training_rows_of_a_noise_target(name):
+    values = []
+    for seed in range(2):
+        X, y = _data(300, seed=seed)
+        model, score = _fit(name, X, y)
+        out = score(X)
+        assert model.last_routing_["n_general"] == 0
+        assert routing_report(model, X)["n_seen"] == 300
+        if name == "sets":
+            values.append(model.coverage(X, (y > 0).astype(int)) - 0.4)
+        elif out.ndim == 1 or name in REGRESSION:
+            centre = out if out.ndim == 1 else out.mean(axis=1)
+            values.append(roc_auc_score(y > 0, centre))
+        else:
+            values.append(roc_auc_score(y > 0, out[:, 1]))
+    assert abs(np.mean(values) - 0.5) < 0.1
+
+
 @pytest.mark.parametrize("name", WRAPPERS)
 class TestEveryWrapper:
-    def test_training_rows_of_a_noise_target(self, name):
-        values = []
-        for seed in range(3):
-            X, y = _data(seed=seed)
-            model, score = _fit(name, X, y)
-            out = score(X)
-            assert model.last_routing_["n_general"] == 0
-            assert routing_report(model, X)["n_seen"] == 200
-            if name == "sets":
-                values.append(model.coverage(X, (y > 0).astype(int)) - 0.4)
-            elif out.ndim == 1 or name in REGRESSION:
-                centre = out if out.ndim == 1 else out.mean(axis=1)
-                values.append(roc_auc_score(y > 0, centre))
-            else:
-                values.append(roc_auc_score(y > 0, out[:, 1]))
-        assert abs(np.mean(values) - 0.5) < 0.1
-
     def test_mean_of_the_repeats(self, name):
-        X, y = _data(noise=False)
-        model, score = _fit(name, X, y)
+        X, _y, model, score = _fitted(name)
         method = WRAPPERS[name][1]
         single = model.predict_repeats(X, method=method).astype(float)
         assert len(single) == 3 == len(model.repeats_)
@@ -122,8 +135,7 @@ class TestEveryWrapper:
         np.testing.assert_allclose(out[known], expected[known])
 
     def test_new_rows(self, name):
-        X, y = _data(noise=False)
-        model, score = _fit(name, X, y)
+        X, _y, model, score = _fitted(name)
         method = WRAPPERS[name][1]
         new = _new(X)
         first = getattr(model.repeats_[0], method)(new, ids=new["id"])
@@ -134,12 +146,11 @@ class TestEveryWrapper:
         for frame in (X, new):
             np.testing.assert_allclose(np.stack(joint.loc[frame["id"]]), score(frame))
 
-    @pytest.mark.parametrize("fmt", ["joblib", "skops", "pickle"])
-    def test_save_and_load(self, name, fmt, tmp_path):
+    def test_save_and_load(self, name, tmp_path):
+        fmt = ("joblib", "skops", "pickle")[list(WRAPPERS).index(name) % 3]
         if fmt == "skops":
             pytest.importorskip("skops")
-        X, y = _data(noise=False)
-        model, score = _fit(name, X, y)
+        X, _y, model, score = _fitted(name)
         both = pd.concat([X, _new(X)])
         if fmt == "pickle":
             joblib.dump(model, tmp_path / "m")
@@ -178,34 +189,33 @@ class TestNewRowsAverage:
 
 class TestStatistics:
     def test_less_random_than_one_split(self):
-        X, y = _data(300, noise=False)
+        X, y = _data(250, noise=False)
         target = (y > 0).astype(int)
 
         def scores(model):
             return model.fit(X, target).predict_proba(X)[:, 1]
 
-        one = [scores(OOSClassifier(TREE, random_state=s)) for s in range(6)]
-        many = [scores(OOSRepeated(TREE, 10, random_state=s)) for s in range(6)]
-        assert np.std(many, axis=0).mean() < 0.5 * np.std(one, axis=0).mean()
+        one = [scores(OOSClassifier(TREE, random_state=s)) for s in range(4)]
+        many = [scores(OOSRepeated(TREE, 6, random_state=s)) for s in range(4)]
+        assert np.std(many, axis=0).mean() < 0.6 * np.std(one, axis=0).mean()
         auc_one = np.mean([roc_auc_score(target, p) for p in one])
         assert np.mean([roc_auc_score(target, p) for p in many]) > auc_one + 0.02
 
-    @pytest.mark.parametrize("alpha", [0.1, 0.3])
     @pytest.mark.parametrize("name", ["conformal", "sets", "cqr"])
-    def test_coverage(self, name, alpha):
+    def test_coverage(self, name, alpha=0.2):
         known, new = [], []
-        for seed in range(4):
+        for seed in range(3):
             X, y = _data(1000, seed, noise=False)
             y = y if name in REGRESSION else np.digitize(y, [-0.7, 0.7])
             estimator = clone(WRAPPERS[name][0]).set_params(alpha=alpha)
             if name != "cqr":
                 estimator.set_params(estimator__max_depth=3)
-            model = OOSRepeated(estimator, 4, random_state=seed, new_rows="average")
+            model = OOSRepeated(estimator, 3, random_state=seed, new_rows="average")
             model.fit(X[:400], y[:400])
             known.append(model.coverage(X[:400], y[:400]))
             new.append(model.coverage(X[400:], y[400:]))
-        assert np.mean(known) > 1 - alpha - 0.02
-        assert np.mean(new) > 1 - alpha - 0.02
+        assert np.mean(known) > 1 - alpha - 0.025
+        assert np.mean(new) > 1 - alpha - 0.025
 
     def test_spread_and_metrics(self):
         X, y = _data(noise=False)

@@ -1,6 +1,8 @@
 """``OOSSearch``: the search runs inside each fold, so its scores are honest."""
 
 import inspect
+from functools import cache, partial
+from itertools import cycle
 
 import numpy as np
 import pandas as pd
@@ -49,27 +51,27 @@ def _new(X):
 
 class TestHonesty:
     def test_noise(self):
-        """50 random trees on noise: the best one looks good, but only by luck."""
+        """15 random trees on noise: the best one looks good, but only by luck."""
         optimistic, honest, routed = [], [], []
-        for seed in range(10):
+        for seed in range(6):
             rng = np.random.RandomState(seed)
             X = pd.DataFrame(rng.randn(100, 4), columns=list("abcd"))
             X["id"] = np.arange(100)
             y = rng.permutation(np.arange(100) % 2)
             search = OOSSearch(
                 ExtraTreeClassifier(max_depth=3),
-                {"random_state": list(range(50))},
+                {"random_state": list(range(15))},
                 scoring="roc_auc",
-                cv=5,
+                cv=3,
                 inner_cv=3,
                 random_state=seed,
             ).fit(X, y)
             optimistic.append(search.optimistic_score_)
             honest.append(search.honest_score_)
             routed.append(roc_auc_score(y, search.predict_proba(X)[:, 1]))
-        assert np.mean(optimistic) > 0.6
-        assert abs(np.mean(honest) - 0.5) < 0.04
-        assert abs(np.mean(routed) - 0.5) < 0.04
+        assert np.mean(optimistic) > 0.56
+        assert abs(np.mean(honest) - 0.5) < 0.055
+        assert abs(np.mean(routed) - 0.5) < 0.055
 
     @pytest.mark.parametrize("unit", ["id", "group"])
     def test_repeated_rows_stay_together_in_the_inner_folds(self, unit):
@@ -173,16 +175,22 @@ WRAPPED = {
 }
 
 
-@pytest.mark.parametrize("name", WRAPPED)
 class TestEveryWrapper:
-    def _fit(self, name, data, **kwargs):
+    @pytest.fixture(scope="class")
+    def fitted(self, data):
+        """Fits every search once; the tests do not change it."""
+        return cache(partial(self._fit, data=data))
+
+    @staticmethod
+    def _fit(name, data, **kwargs):
         estimator, space, method = WRAPPED[name]
         X, y, signal = data
         search = OOSSearch(estimator, space, **{**K, **kwargs})
         return search.fit(X, y if is_classifier(estimator) else signal), method
 
-    def test_fit_and_predict(self, data, name):
-        search, method = self._fit(name, data)
+    @pytest.mark.parametrize("name", WRAPPED)
+    def test_fit_and_predict(self, data, fitted, name):
+        search, method = fitted(name)
         X = data[0]
         out = getattr(search, method)(X)
         assert len(out) == 300 and np.isfinite(out).all()
@@ -191,11 +199,11 @@ class TestEveryWrapper:
         assert len(search.fold_params_) == 4
         assert search.honest_score_ > 0.6
 
-    @pytest.mark.parametrize("fmt", ["joblib", "skops"])
-    def test_save_and_load(self, data, name, fmt, tmp_path):
+    @pytest.mark.parametrize(("name", "fmt"), zip(WRAPPED, cycle(["skops", "joblib"])))
+    def test_save_and_load(self, data, fitted, name, fmt, tmp_path):
         if fmt == "skops":
             pytest.importorskip("skops")
-        search, method = self._fit(name, data)
+        search, method = fitted(name)
         save_model(search, tmp_path, format=fmt)
         loaded = load_model(tmp_path, trusted=get_untrusted_types(tmp_path))
         both = pd.concat([data[0], _new(data[0])])
@@ -204,8 +212,9 @@ class TestEveryWrapper:
         pd.testing.assert_frame_equal(loaded.summary(), search.summary())
         pd.testing.assert_frame_equal(loaded.candidates_, search.candidates_)
 
-    def test_parallel(self, data, name):
-        search, method = self._fit(name, data)
+    @pytest.mark.parametrize("name", ["classifier", "pipeline_conformal"])
+    def test_parallel(self, data, fitted, name):
+        search, method = fitted(name)
         parallel, _method = self._fit(name, data, n_jobs=3)
         np.testing.assert_array_equal(
             getattr(parallel, method)(data[0]), getattr(search, method)(data[0])

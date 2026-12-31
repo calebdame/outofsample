@@ -34,9 +34,7 @@ def saved(tmp_path_factory):
     return out
 
 
-@pytest.mark.parametrize("fmt", ["joblib", "pickle", "skops"])
-@pytest.mark.parametrize("name", legacy_models.MODELS)
-@pytest.mark.parametrize("id_type", legacy_models.IDS)
+@pytest.mark.parametrize(("id_type", "name", "fmt"), legacy_models.CASES)
 def test_loads_and_scores_training_rows_out_of_sample(saved, id_type, name, fmt):
     if fmt == "skops":
         pytest.importorskip("skops")

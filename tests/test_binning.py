@@ -34,7 +34,7 @@ class TestCuts:
 
     def test_dominant_value_is_separate(self):
         rng = np.random.RandomState(0)
-        values = np.r_[np.zeros(600), rng.uniform(1, 2, 400)]
+        values = np.r_[np.zeros(650), rng.uniform(0, 2, 350)]
         parts = _partition(values)
         assert parts[0] == [0]
         assert len(parts) >= 4

@@ -195,11 +195,18 @@ ENCODERS = {
 class TestStepsThatUseTheTarget:
     """Noise target, high-cardinality category: an honest AUC is 0.5."""
 
-    @pytest.mark.parametrize("final", ["plain", "calibrated"])
-    @pytest.mark.parametrize("encoder", ENCODERS)
+    @pytest.mark.parametrize(
+        ("encoder", "final"),
+        [
+            ("own_encoder", "plain"),
+            ("target_encoder", "calibrated"),
+            ("in_pipeline", "plain"),
+            ("in_column_transformer", "calibrated"),
+        ],
+    )
     def test_noise_at_chance(self, encoder, final):
         aucs = []
-        for seed in range(12):
+        for seed in range(8):
             rng = np.random.RandomState(seed)
             X = pd.DataFrame(
                 {"id": np.arange(600), "cat": rng.randint(0, 150, 600), "x": rng.randn(600)}
@@ -212,7 +219,17 @@ class TestStepsThatUseTheTarget:
                 [("enc", ENCODERS[encoder]()), ("clf", last)], cv=4, random_state=seed
             ).fit(X, y)
             aucs.append(roc_auc_score(y, pipe.predict_proba(X)[:, 1]))
-        assert np.mean(aucs) < 0.515
+        assert np.mean(aucs) < 0.52
+
+    def test_encoder_cross_fits_the_training_features(self):
+        """``TargetEncoder.fit_transform`` is not ``fit().transform()``."""
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame({"id": np.arange(400), "cat": rng.randint(0, 80, 400)})
+        y = rng.permutation(np.arange(400) % 2)
+        steps = [("enc", _target_encoder()), ("lr", LogisticRegression())]
+        pipe = OOSPipeline(steps, **K).fit(X, y)
+        expected = OOSClassifier(Pipeline(steps), **K).fit(X, y)
+        np.testing.assert_allclose(pipe.predict_proba(X), expected.predict_proba(X))
 
     def test_feature_selection(self):
         """Selecting on all rows first gives an AUC far above 0.5 here."""

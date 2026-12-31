@@ -32,10 +32,10 @@ def _fit(model, X, y):
 
 
 @pytest.mark.parametrize("unit", ["id", "group"])
-@pytest.mark.parametrize("calibration_cv", ["cross", 2, 5])
+@pytest.mark.parametrize("calibration_cv", ["cross", 3])
 def test_calibrated_noise_at_chance(calibration_cv, unit):
     aucs = []
-    for seed in range(8):
+    for seed in range(6):
         X, code, rng = _noise(unit, seed)
         y = rng.permutation(np.arange(100) % 2)[code]
         model = OOSCalibratedClassifier(

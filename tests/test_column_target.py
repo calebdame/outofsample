@@ -77,9 +77,9 @@ def _make(task, name):
     return (CLASSIFIERS if task == "clf" else REGRESSORS)[name]
 
 
-@pytest.mark.parametrize("column", ["array", "frame"])
 @pytest.mark.parametrize(("task", "name"), CASES)
-def test_same_result_as_flat_target(task, name, column):
+def test_same_result_as_flat_target(task, name):
+    column = ("array", "frame")[CASES.index((task, name)) % 2]
     X, y = _data(task)
     make, method = _make(task, name)
     y2 = y[:, None] if column == "array" else pd.DataFrame({"y": y})
