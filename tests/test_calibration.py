@@ -8,7 +8,12 @@ import pytest
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 
-from outofsample._calibration import OOSCalibratedClassifier
+from outofsample._calibration import (
+    OOSCalibratedClassifier,
+    _fit_logistic,
+    apply_single_calibrator,
+    fit_single_calibrator,
+)
 
 
 class TestBetaCalibration:
@@ -632,10 +637,10 @@ class TestSmallFoldCalibration:
         y_oos = y[np.concatenate(model.oos_classifier_.oos_index_)]
         fold0 = int(np.flatnonzero([len(o) == 3 for o in model.oos_classifier_.oos_ids_])[0])
         other = oos["fold_indices"] != fold0
-        ref = LogisticRegression(max_iter=1000).fit(oos["probabilities"][other, 1:2], y_oos[other])
+        _, ref = fit_single_calibrator(oos["probabilities"][other, 1], y_oos[other], "platt")
         (method, cal), _positions = model._fold_cal_data_[fold0][0]
         assert method == "platt"
-        np.testing.assert_allclose(cal.coef_, ref.coef_)
+        np.testing.assert_allclose(cal[0], ref[0])
 
 
 class TestBinaryLabelValues:
@@ -675,3 +680,80 @@ class TestBinaryLabelValues:
         np.testing.assert_array_equal(model.predict(X), np.array(labels)[reference.predict(X)])
         if method == "auto":
             assert model.best_calibration_method_ == reference.best_calibration_method_
+
+
+class TestUnpenalizedLogistic:
+    """Platt and beta calibration on the log-odds, without shrinkage."""
+
+    @staticmethod
+    def _scores(n=20_000, seed=0):
+        """A rare event (rate about 1%) with correct probabilities."""
+        rng = np.random.RandomState(seed)
+        true = 1 / (1 + np.exp(-(1.5 * rng.randn(n) - 6)))
+        return true, (rng.uniform(size=n) < true).astype(int)
+
+    @pytest.mark.parametrize("method", ["platt", "beta"])
+    def test_rare_event_is_not_shrunk(self, method):
+        p, y = self._scores()
+        calibrated = apply_single_calibrator(fit_single_calibrator(p, y, method), p)
+        top = np.argsort(-p)[:200]
+        assert calibrated[top].mean() == pytest.approx(p[top].mean(), rel=0.25)
+
+    def test_rare_event_through_the_wrapper(self):
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame(rng.randn(20_000, 3), columns=list("abc"))
+        y = (rng.uniform(size=20_000) < 1 / (1 + np.exp(-(1.5 * X["a"] - 6)))).astype(int)
+        X["id"] = np.arange(20_000)
+        p = OOSCalibratedClassifier(LogisticRegression(), random_state=0).fit(X, y)
+        p = p.predict_proba(X)[:, 1]
+        top = np.argsort(-X["a"].to_numpy())[:200]
+        assert p[top].mean() == pytest.approx(y[top].mean(), rel=0.3)
+
+    @pytest.mark.parametrize("method", ["platt", "beta"])
+    def test_undoes_a_known_distortion(self, method):
+        rng = np.random.RandomState(0)
+        z = rng.randn(50_000)
+        y = (rng.uniform(size=50_000) < 1 / (1 + np.exp(-z))).astype(int)
+        distorted = 1 / (1 + np.exp(-(3 * z + 1)))
+        calibrated = apply_single_calibrator(fit_single_calibrator(distorted, y, method), distorted)
+        np.testing.assert_allclose(calibrated, 1 / (1 + np.exp(-z)), atol=0.03)
+
+    def test_solver_matches_scikit_learn(self):
+        rng = np.random.RandomState(0)
+        Z = rng.randn(500, 2) * [1, 30] + [0, 5]
+        y = (Z[:, 0] + rng.randn(500) > 0.7).astype(int)
+        coef, intercept = _fit_logistic(Z, y)
+        n1, n0 = y.sum(), (1 - y).sum()
+        target = np.where(y == 1, (n1 + 1) / (n1 + 2), 1 / (n0 + 2))
+        reference = LogisticRegression(C=1e10, tol=1e-10, max_iter=10_000).fit(
+            np.r_[Z, Z], np.repeat([1, 0], 500), sample_weight=np.r_[target, 1 - target]
+        )
+        np.testing.assert_allclose(coef, reference.coef_[0], rtol=1e-3)
+        np.testing.assert_allclose(intercept, reference.intercept_[0], rtol=1e-3)
+
+    @pytest.mark.parametrize("method", ["platt", "beta"])
+    @pytest.mark.parametrize(
+        ("p", "y"),
+        [
+            ([0.0, 0.0, 1.0, 1.0], [0, 0, 1, 1]),
+            ([0.0, 0.2, 1.0, 1.0], [0, 1, 0, 1]),
+            ([0.3, 0.3, 0.3, 0.3], [0, 1, 0, 0]),
+            ([0.1, 0.4, 0.6, 0.9], [0, 0, 0, 0]),
+        ],
+        ids=["separated", "exact_0_and_1", "constant", "one_class"],
+    )
+    def test_degenerate_scores(self, p, y, method):
+        p = np.array(p)
+        calibrated = apply_single_calibrator(
+            fit_single_calibrator(p, np.array(y), method), np.r_[p, 0.0, 0.5, 1.0]
+        )
+        assert np.isfinite(calibrated).all()
+        assert (calibrated > 0).all() and (calibrated < 1).all()
+
+    def test_beta_is_monotonic(self):
+        grid = np.linspace(0, 1, 101)
+        for seed in range(20):
+            rng = np.random.RandomState(seed)
+            p = rng.beta(0.5, 2, 60)
+            cal = fit_single_calibrator(p, rng.randint(0, 2, 60), "beta")
+            assert (np.diff(apply_single_calibrator(cal, grid)) >= 0).all()

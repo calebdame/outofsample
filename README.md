@@ -102,7 +102,7 @@ calibrated_probs = model.predict_proba(X)
 | Method | Description |
 |---|---|
 | `"auto"` | Fits all methods, picks best by Brier score |
-| `"platt"` (default) | Platt scaling (2 params) |
+| `"platt"` (default) | Platt scaling on the log-odds, no penalty (2 params) |
 | `"beta"` | Beta calibration (3 params, captures asymmetry) |
 | `"isotonic"` | Non-parametric, monotonic |
 | `"temperature"` | Single scaling parameter |

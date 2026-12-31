@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import minimize_scalar
+from scipy.special import expit, logit
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
@@ -56,10 +57,11 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
         verbose: Verbosity level.
         scoring: Metrics to compute on OOS folds.
         calibration_method: Calibration algorithm. One of:
-            - ``"beta"`` — Beta calibration via LogisticRegression
-              on ``[log(s), log(1-s)]``. 3 parameters.
-            - ``"sigmoid"`` or ``"platt"`` (default) — Platt scaling via
-              LogisticRegression. 2 parameters.
+            - ``"beta"`` — Beta calibration: logistic regression without
+              penalty on ``[log(s), -log(1-s)]``. 3 parameters.
+            - ``"sigmoid"`` or ``"platt"`` (default) — Platt scaling:
+              logistic regression without penalty on the log-odds of the
+              score, with Platt's smoothed targets. 2 parameters.
             - ``"isotonic"`` — Isotonic regression. Non-parametric.
         calibration_cv: Calibration strategy. One of:
             - ``"cross"`` (default) — Cross-calibration: calibrator i trained
@@ -737,6 +739,65 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
 # ----------------------------------------------------------------------
 
 
+def _beta_features(p: np.ndarray, eps: float) -> np.ndarray:
+    p = np.clip(p, eps, 1 - eps)
+    return np.column_stack([np.log(p), np.log(1 - p)])
+
+
+def _calibration_features(method: str, p: np.ndarray, eps: float) -> np.ndarray:
+    """Log-odds (Platt) or ``[log(p), -log(1 - p)]`` (beta), one row per score."""
+    features = _beta_features(np.asarray(p, dtype=float), eps) * [1.0, -1.0]
+    return features if method == "beta" else features.sum(axis=1, keepdims=True)
+
+
+def _fit_logistic(features: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
+    """Logistic regression without a penalty, fitted by Newton's method.
+
+    A penalty would pull the calibrated probabilities towards the base rate,
+    most of all for rare classes. Platt's smoothed targets
+    ``(n1 + 1) / (n1 + 2)`` and ``1 / (n0 + 2)`` keep the solution finite when
+    the scores separate the classes, or when only one class is present.
+
+    Args:
+        features: Matrix of shape ``(n, k)``.
+        y: Binary labels.
+
+    Returns:
+        ``(coef, intercept)``.
+    """
+    n_pos = float(np.sum(y))
+    n_neg = len(y) - n_pos
+    target = np.where(y == 1, (n_pos + 1) / (n_pos + 2), 1 / (n_neg + 2))
+    centre, scale = features.mean(axis=0), features.std(axis=0)
+    varies = scale > 1e-12 * (1 + np.abs(centre))
+    scale = np.where(varies, scale, 1.0)
+    # Columns without variation get the coefficient 0
+    Z = np.column_stack([(features - centre) / scale * varies, np.ones(len(features))])
+
+    def loss(w: np.ndarray) -> float:
+        z = Z @ w
+        return float(np.mean(np.logaddexp(0, z) - target * z))
+
+    weights = np.zeros(Z.shape[1])
+    weights[-1] = logit(target.mean())
+    current = loss(weights)
+    for _ in range(100):
+        prob = expit(Z @ weights)
+        gradient = Z.T @ (prob - target) / len(Z)
+        if np.max(np.abs(gradient)) < 1e-10:
+            break
+        hessian = (Z * (prob * (1 - prob))[:, None]).T @ Z / len(Z)
+        step = np.linalg.lstsq(hessian, gradient, rcond=None)[0]
+        size = 1.0
+        while (new := loss(weights - size * step)) > current and size > 1e-8:
+            size /= 2
+        if new >= current:
+            break
+        weights, current = weights - size * step, new
+    coef = weights[:-1] / scale
+    return coef, float(weights[-1] - coef @ centre)
+
+
 def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[str, Any]:
     """Fit a single calibrator on 1D probabilities vs binary labels.
 
@@ -749,17 +810,20 @@ def fit_single_calibrator(p: np.ndarray, y: np.ndarray, method: str) -> tuple[st
     Returns:
         Tuple of ``(method_name, fitted_model)``.
     """
-    if method == "beta":
-        p_clipped = np.clip(p, 1e-10, 1 - 1e-10)
-        features = np.column_stack([np.log(p_clipped), np.log(1 - p_clipped)])
-        cal = LogisticRegression(max_iter=1000, solver="lbfgs")
-        cal.fit(features, y)
-        return ("beta", cal)
-
-    if method in _PLATT_ALIASES:
-        cal = LogisticRegression(max_iter=1000, solver="lbfgs")
-        cal.fit(p.reshape(-1, 1), y)
-        return ("platt", cal)
+    if method == "beta" or method in _PLATT_ALIASES:
+        # n rows say nothing about probabilities beyond about 1/n, and the
+        # logit of an exact 0 or 1 (common for forests) is infinite
+        eps = 1 / (len(p) + 2)
+        kind = "beta" if method == "beta" else "platt"
+        features = _calibration_features(kind, p, eps)
+        coef, intercept = _fit_logistic(features, y)
+        if kind == "beta" and np.any(coef < 0):
+            # Beta calibration needs both coefficients >= 0 to be monotonic
+            keep = int(np.argmax(coef))
+            kept, intercept = _fit_logistic(features[:, [keep]], y)
+            coef = np.zeros(2)
+            coef[keep] = max(kept[0], 0.0)
+        return (kind, (coef, intercept, eps))
 
     if method == "isotonic":
         cal = IsotonicRegression(out_of_bounds="clip", y_min=0, y_max=1)
@@ -807,13 +871,12 @@ def apply_single_calibrator(calibrator: tuple[str, Any], p: np.ndarray) -> np.nd
     """
     method, cal = calibrator
 
-    if method == "beta":
-        p_clipped = np.clip(p, 1e-10, 1 - 1e-10)
-        features = np.column_stack([np.log(p_clipped), np.log(1 - p_clipped)])
-        return cal.predict_proba(features)[:, 1]
-
-    if method == "platt":
-        return cal.predict_proba(p.reshape(-1, 1))[:, 1]
+    if method in ("beta", "platt"):
+        if isinstance(cal, LogisticRegression):  # fitted by outofsample <= 1.1.0
+            features = p.reshape(-1, 1) if method == "platt" else _beta_features(p, 1e-10)
+            return cal.predict_proba(features)[:, 1]
+        coef, intercept, eps = cal
+        return expit(_calibration_features(method, p, eps) @ coef + intercept)
 
     if method == "isotonic":
         return cal.predict(p)
