@@ -84,10 +84,11 @@ class TestSeveralOutputs:
         assert [c.tolist() for c in model.classes_] == [[0, 1, 2], [0, 1]]
         probs = model.predict_proba(X)
         oos = model.get_oos_predictions()
-        order = np.argsort(oos["ids"])
-        for expected, stored, n_classes in zip(probs, oos["probabilities"], (3, 2), strict=True):
+        np.testing.assert_array_equal(oos[["prediction_0", "prediction_1"]], model.predict(X))
+        for k, (expected, n_classes) in enumerate(zip(probs, (3, 2), strict=True)):
             assert expected.shape == (103, n_classes)
-            np.testing.assert_allclose(stored[order], expected)
+            stored = oos[[f"probability_{k}_{c}" for c in range(n_classes)]]
+            np.testing.assert_allclose(stored, expected)
         overall = model.cv_results_["overall"]["accuracy"]
         assert overall == pytest.approx((model.predict(X) == y).mean())
         save_model(model, tmp_path)
@@ -112,7 +113,7 @@ class TestSeveralOutputs:
         assert [p.shape for p in result["probabilities"]] == [(150, 3), (150, 2)]
         model = OOSClassifier(estimator, cv=3, random_state=0).fit(X[:120], y[:120])
         model.refresh(X, y)
-        assert len(model.get_oos_predictions()["probabilities"][0]) == 150
+        assert len(model.get_oos_predictions()) == 150
 
 
 class TestRareClasses:

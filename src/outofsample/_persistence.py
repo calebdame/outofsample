@@ -980,6 +980,13 @@ def _save_stacking(model: Any, save_dir: Path, store: _Store) -> None:
     _write_wrapper_meta(save_dir, type(model).__name__, store)
     # last_routing_ describes a prediction call, not the fitted model
     attrs = {k: v for k, v in vars(model).items() if k.endswith("_") and k != "last_routing_"}
+    labels = attrs.get("_row_labels_")
+    if store.serializer == "skops" and labels is not None and labels.dtype == object:
+        plain = (str, int, float, datetime.date)
+        if not all(isinstance(v, plain) and not isinstance(v, pd.Timestamp) for v in labels):
+            # skops cannot store such an index (time zones, tuples) without extra
+            # trusted types; the OOS predictions are useless without it
+            attrs = {k: v for k, v in attrs.items() if k not in ("_row_labels_", "_oos_preds_")}
     state = {"params": model.get_params(deep=False), "attrs": attrs}
     store.dump(state, save_dir, "state")
 

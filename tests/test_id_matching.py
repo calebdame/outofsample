@@ -112,8 +112,7 @@ class TestUnitChangesBetweenFitAndPredict:
         feats = X.drop(columns="id")
         preds = model.predict(feats, ids=DAY_FORMS[predict_form])
         assert model.last_routing_["n_general"] == 0
-        oos = model.get_oos_predictions()["predictions"]
-        np.testing.assert_array_equal(preds[np.concatenate(model.oos_index_)], oos)
+        np.testing.assert_array_equal(preds, model.get_oos_predictions()["prediction"])
 
     def test_mixed_units_of_one_day_are_duplicates(self):
         ids = np.concatenate([DAY_FORMS["date"], DAY_FORMS["timestamp"]])
@@ -132,7 +131,7 @@ class TestUnitChangesBetweenFitAndPredict:
 
     def test_oos_ids_keep_their_type(self):
         X, y = _frame(DAY_FORMS["ns"])
-        ids = _clf().fit(X, y).get_oos_predictions()["ids"]
+        ids = _clf().fit(X, y).get_oos_predictions()["id"]
         assert ids.dtype == X["id"].dtype
 
 

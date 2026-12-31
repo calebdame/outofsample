@@ -156,7 +156,7 @@ def test_pure_noise_target_scores_at_chance():
         ("tree", DecisionTreeClassifier(random_state=0)),
     ]
     stack = OOSStackingClassifier(estimators=bases, cv=5, random_state=0).fit(X, y)
-    oos_auc = roc_auc_score(y, stack.get_oos_predictions()["probabilities"][:, 1])
+    oos_auc = roc_auc_score(y, stack.get_oos_predictions()["probability_1"])
     assert abs(oos_auc - 0.5) < 0.1
 
     # Naive stacking: meta-model trained on in-sample base predictions
@@ -196,9 +196,9 @@ def test_predict_on_training_rows_matches_oos(n_classes):
         random_state=0,
     ).fit(X, y)
     oos = stack.get_oos_predictions()
-    np.testing.assert_array_equal(oos["ids"], X["id"].to_numpy())
-    np.testing.assert_array_equal(stack.predict(X), oos["predictions"])
-    np.testing.assert_allclose(stack.predict_proba(X), oos["probabilities"])
+    np.testing.assert_array_equal(oos["id"], X["id"].to_numpy())
+    np.testing.assert_array_equal(stack.predict(X), oos["prediction"])
+    np.testing.assert_allclose(stack.predict_proba(X), oos.filter(like="probability_"))
     assert stack.predict_proba(X).shape == (len(X), n_classes)
     np.testing.assert_array_equal(stack.classes_, np.arange(n_classes))
     # binary probabilities contribute one column per base estimator
@@ -207,7 +207,7 @@ def test_predict_on_training_rows_matches_oos(n_classes):
     assert len(stack.cv_results_["folds"]) == 4
     # rows in shuffled order are routed by ID, not position
     perm = np.random.RandomState(0).permutation(len(X))
-    np.testing.assert_array_equal(stack.predict(X.iloc[perm]), oos["predictions"][perm])
+    np.testing.assert_array_equal(stack.predict(X.iloc[perm]), oos["prediction"].to_numpy()[perm])
 
 
 def test_unseen_ids_use_general_path():
@@ -249,7 +249,7 @@ def test_regressor_basic_and_passthrough():
         random_state=0,
         passthrough=True,
     ).fit(X, y)
-    np.testing.assert_allclose(stack.predict(X), stack.get_oos_predictions()["predictions"])
+    np.testing.assert_allclose(stack.predict(X), stack.get_oos_predictions()["prediction"])
     assert stack.transform(X).shape == (len(X), 3)
     assert stack.score(X, y) > 0.9
     assert "r2" in stack.cv_results_["overall"]
@@ -270,8 +270,8 @@ def test_duplicate_ids_share_a_fold():
             estimators=[("lin", LinearRegression())], cv=4, random_state=0
         ).fit(X, y)
     assert len(stack.id_to_fold_) == 40
-    folds = stack.get_oos_predictions()["fold_indices"]
-    assert (pd.Series(folds).groupby(ids).nunique() == 1).all()
+    folds = stack.get_oos_predictions()["fold"]
+    assert (folds.groupby(ids).nunique() == 1).all()
 
 
 def test_group_col_keeps_groups_together_and_is_not_a_feature():
@@ -284,9 +284,9 @@ def test_group_col_keeps_groups_together_and_is_not_a_feature():
         estimators=[("lr", LogisticRegression())], cv=3, random_state=0, group_col="grp"
     ).fit(X, y)
     assert stack.n_features_in_ == 1
-    folds = stack.get_oos_predictions()["fold_indices"]
-    assert (pd.Series(folds).groupby(grp).nunique() == 1).all()
-    np.testing.assert_array_equal(stack.predict(X), stack.get_oos_predictions()["predictions"])
+    folds = stack.get_oos_predictions()["fold"]
+    assert (folds.groupby(grp).nunique() == 1).all()
+    np.testing.assert_array_equal(stack.predict(X), stack.get_oos_predictions()["prediction"])
 
 
 def test_custom_splitter_must_partition():
@@ -385,8 +385,7 @@ def test_save_load_roundtrip(tmp_path, cls, fmt):
     np.testing.assert_array_equal(loaded.predict(X), stack.predict(X))
     if cls == "clf":
         np.testing.assert_allclose(loaded.predict_proba(X), stack.predict_proba(X))
-    for key, value in stack.get_oos_predictions().items():
-        np.testing.assert_array_equal(loaded.get_oos_predictions()[key], value)
+    pd.testing.assert_frame_equal(loaded.get_oos_predictions(), stack.get_oos_predictions())
     X_new = X.assign(id=X["id"] + 1000)
     np.testing.assert_array_equal(loaded.predict(X_new), stack.predict(X_new))
 

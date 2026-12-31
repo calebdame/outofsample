@@ -319,8 +319,8 @@ class OOSConformalQuantileRegressor(
 
         # OOS scores in fold-concatenated order (identical for both models)
         oos_index = np.concatenate(self.lower_regressor_.oos_index_)
-        lo_oos = self.lower_regressor_.get_oos_predictions()
-        hi_oos = self.upper_regressor_.get_oos_predictions()
+        lo_oos = self.lower_regressor_._oos_by_fold()
+        hi_oos = self.upper_regressor_._oos_by_fold()
         y_oos = np.asarray(y_arr[oos_index], dtype=float)
         lower_scores = lo_oos["predictions"] - y_oos
         upper_scores = y_oos - hi_oos["predictions"]

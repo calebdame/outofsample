@@ -90,6 +90,36 @@ def stack_probabilities(blocks: list[Any]) -> Any:
     return np.vstack(blocks)
 
 
+def take_rows(blocks: Any, rows: np.ndarray) -> Any:
+    """Rows of an array, or of every array in a list (one per output)."""
+    if blocks is None:
+        return None
+    return [block[rows] for block in blocks] if isinstance(blocks, list) else blocks[rows]
+
+
+def oos_frame(
+    index: pd.Index,
+    ids: np.ndarray,
+    folds: np.ndarray,
+    predictions: np.ndarray,
+    probabilities: Any,
+    classes: Any,
+) -> pd.DataFrame:
+    """Out-of-sample predictions as a DataFrame, one row per training row."""
+    columns: dict[str, Any] = {"id": ids, "fold": folds}
+    if predictions.ndim == 1:
+        columns["prediction"] = predictions
+    else:
+        for k in range(predictions.shape[1]):
+            columns[f"prediction_{k}"] = predictions[:, k]
+    if isinstance(probabilities, list):
+        for k, block in enumerate(probabilities):
+            columns.update((f"probability_{k}_{c}", block[:, j]) for j, c in enumerate(classes[k]))
+    elif probabilities is not None:
+        columns.update((f"probability_{c}", probabilities[:, j]) for j, c in enumerate(classes))
+    return pd.DataFrame(columns, index=index)
+
+
 class _OOSBase(WrapperTagsMixin, BaseEstimator):
     """Private base implementing the K-fold out-of-sample pattern.
 
@@ -397,6 +427,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
                 self.cv_strategy_ = splitter
                 splits = list_splits(splitter, rows.features, y_arr, groups)
             self.id_to_fold_ = {}
+        self._row_labels_ = rows.features.index.to_numpy()
         self.oos_index_ = [oos_idx for _train, oos_idx in splits]
         self.oos_ids_ = [rows.ids[oos_idx] for _train, oos_idx in splits]
         self.train_ids_ = [rows.ids[train_idx] for train_idx, _oos in splits]
@@ -725,21 +756,39 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
     # Additional sklearn-compatible methods
     # ------------------------------------------------------------------
 
-    def get_oos_predictions(self) -> dict[str, np.ndarray]:
+    def get_oos_predictions(self) -> pd.DataFrame:
         """Return the out-of-sample predictions generated during ``fit()``.
 
-        These are the actual out-of-sample predictions — each sample was predicted
-        by the fold model that never saw it. Only available immediately after
-        ``fit()``; not persisted across ``save_model``/``load_model``.
+        Each row was predicted by the fold model that never saw it. The rows
+        are in the order of the training data and keep its index, so the
+        result lines up with ``y`` and with the columns of ``X``. Rows that no
+        fold held out (``TimeFolds``, custom splitters) are missing. Only
+        available after ``fit()``; not persisted across
+        ``save_model``/``load_model``.
 
         Returns:
-            Dict with keys ``"ids"``, ``"predictions"``, ``"fold_indices"``,
-            and optionally ``"probabilities"`` (a list with one matrix per
-            output for multi-output classifiers).
+            DataFrame with the columns ``id``, ``fold`` and ``prediction``, and
+            for classifiers ``probability_<class>`` for every class. Models
+            with several outputs have ``prediction_<output>`` and
+            ``probability_<output>_<class>``.
 
         Raises:
             ValueError: If called on a loaded model (predictions not persisted).
         """
+        oos = self._oos_by_fold()
+        rows = np.concatenate(self.oos_index_)
+        order = np.argsort(rows, kind="stable")
+        return oos_frame(
+            pd.Index(self._row_labels_)[rows[order]],
+            oos["ids"][order],
+            oos["fold_indices"][order],
+            oos["predictions"][order],
+            take_rows(oos.get("probabilities"), order),
+            getattr(self, "classes_", None),
+        )
+
+    def _oos_by_fold(self) -> dict[str, Any]:
+        """The same predictions as arrays in fold order, matching ``oos_index_``."""
         check_is_fitted(self)
         if not hasattr(self, "_oos_raw_preds_"):
             raise ValueError(

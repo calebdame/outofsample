@@ -226,8 +226,7 @@ class TestLastRouting:
         X, y = data
         model = OOSClassifier(LogisticRegression(), cv=4, random_state=0).fit(X, y)
         oos = model.get_oos_predictions()
-        order = np.argsort(oos["ids"])
-        np.testing.assert_array_equal(model.predict(X), oos["predictions"][order])
+        np.testing.assert_array_equal(model.predict(X), oos["prediction"])
 
     def test_transform(self, data, mixed):
         X, y = data

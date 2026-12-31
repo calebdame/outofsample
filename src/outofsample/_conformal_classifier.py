@@ -295,7 +295,7 @@ class OOSConformalClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMix
         if hasattr(self.oos_classifier_, "feature_names_in_"):
             self.feature_names_in_ = self.oos_classifier_.feature_names_in_
 
-        oos = self.oos_classifier_.get_oos_predictions()
+        oos = self.oos_classifier_._oos_by_fold()
         oos_index = np.concatenate(self.oos_classifier_.oos_index_)
         label_idx = np.searchsorted(self.classes_, y_arr[oos_index])
         probs = oos["probabilities"]

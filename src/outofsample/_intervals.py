@@ -499,7 +499,7 @@ class OOSConformalRegressor(WrapperTagsMixin, RegressorMixin, MetaEstimatorMixin
             self.feature_names_in_ = self.oos_regressor_.feature_names_in_
 
         # 2. Get OOS predictions and compute residuals
-        oos_data = self.oos_regressor_.get_oos_predictions()
+        oos_data = self.oos_regressor_._oos_by_fold()
         all_oos_indices = np.concatenate(self.oos_regressor_.oos_index_)
         y_true_oos = y_arr[all_oos_indices]
         y_pred_oos = oos_data["predictions"]

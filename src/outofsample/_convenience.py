@@ -72,7 +72,7 @@ def predict_oos(
         >>> result = predict_oos(RandomForestClassifier(), X, y, id_col="id", cv=5)
         >>> result["predictions"]  # OOS predictions in original row order
     """
-    from ._estimators import OOSModel
+    from ._estimators import OOSModel, take_rows
 
     wrapper = OOSModel(
         estimator,
@@ -88,25 +88,13 @@ def predict_oos(
     )
     wrapper.fit(X, y, ids=ids)
 
-    oos = wrapper.get_oos_predictions()
-
-    # Reorder from fold order to original row order
-    # oos_index_ contains the original row indices for each fold
-    all_orig_indices = np.concatenate(wrapper.oos_index_)
-    sort_order = np.argsort(all_orig_indices)
-
-    result: dict[str, Any] = {
-        "predictions": oos["predictions"][sort_order],
-        "ids": oos["ids"][sort_order],
-        "fold_indices": oos["fold_indices"][sort_order],
+    # From fold order to the order of X
+    oos = wrapper._oos_by_fold()
+    order = np.argsort(np.concatenate(wrapper.oos_index_), kind="stable")
+    return {
+        "predictions": oos["predictions"][order],
+        "ids": oos["ids"][order],
+        "fold_indices": oos["fold_indices"][order],
         "cv_results": wrapper.cv_results_,
-        "probabilities": None,
+        "probabilities": take_rows(oos.get("probabilities"), order),
     }
-
-    if "probabilities" in oos:
-        probs = oos["probabilities"]
-        result["probabilities"] = (
-            [p[sort_order] for p in probs] if isinstance(probs, list) else probs[sort_order]
-        )
-
-    return result

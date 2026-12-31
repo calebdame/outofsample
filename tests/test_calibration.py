@@ -775,7 +775,7 @@ class TestSmallFoldCalibration:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             model.fit(X, y)
-        oos = model.oos_classifier_.get_oos_predictions()
+        oos = model.oos_classifier_._oos_by_fold()
         y_oos = y[np.concatenate(model.oos_classifier_.oos_index_)]
         fold0 = int(np.flatnonzero([len(o) == 3 for o in model.oos_classifier_.oos_ids_])[0])
         other = oos["fold_indices"] != fold0

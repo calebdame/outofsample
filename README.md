@@ -273,7 +273,7 @@ stack = OOSStackingClassifier(
 )
 stack.fit(X, y)
 stack.predict_proba(X)          # training rows: out-of-sample stacked predictions
-stack.get_oos_predictions()     # same values, computed during fit
+stack.get_oos_predictions()     # the same as a DataFrame: id, fold, prediction, probabilities
 stack.transform(X)              # the meta-features each row is scored with
 ```
 
