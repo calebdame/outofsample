@@ -625,3 +625,178 @@ def test_unit_codes_link_rows_through_ids_and_groups():
     groups = np.array(["a", "b", "b", None, "c", None], dtype=object)
     assert unit_codes(ids, groups).tolist() == [0, 0, 0, 1, 2, 3]
     assert unit_codes(ids).tolist() == [0, 0, 1, 2, 3, 4]
+
+
+def make_overlap_data(n=4000, prior=0.3, c=0.3, seed=0):
+    """SCAR PU data whose classes overlap, with a pure positive region.
+
+    Half of the positives sit far from the negatives, the other half overlap
+    them. The mean of P(y=1|x) over the positives is well below 1, which is
+    what biases the Elkan-Noto mean estimator.
+    """
+    rng = np.random.RandomState(seed)
+    y = (rng.uniform(size=n) < prior).astype(int)
+    far = rng.uniform(size=n) < 0.5
+    feats = rng.randn(n, 2)
+    feats[:, 0] += y * np.where(far, 5.0, 0.7)
+    X = pd.DataFrame(feats, columns=["a", "b"])
+    X.insert(0, "id", np.arange(n))
+    s = np.where((y == 1) & (rng.uniform(size=n) < c), 1, 0)
+    return X, s, y
+
+
+class TestTopRegionEstimator:
+    """The default propensity estimator: labeled share of the purest top region."""
+
+    @staticmethod
+    def _scores(n_pos, n_neg, c, seed, pure=True):
+        """Scores with a pure top (positives above every negative) or none."""
+        rng = np.random.RandomState(seed)
+        y = np.repeat([1, 0], [n_pos, n_neg])
+        scores = rng.uniform(size=n_pos + n_neg) + (y if pure else 0.3 * y)
+        s = (y == 1) & (rng.uniform(size=len(y)) < c)
+        return scores[s], scores[~s], s.sum() / n_pos
+
+    def test_recovers_c_with_a_pure_region(self):
+        from outofsample._prior import top_region
+
+        errors = []
+        for seed in range(20):
+            pos, unl, c_true = self._scores(1000, 3000, 0.3, seed)
+            errors.append(top_region(pos, unl).c - c_true)
+        assert abs(np.mean(errors)) < 0.01
+        assert np.mean(np.abs(errors)) < 0.03
+
+    def test_interval_covers_c_with_a_pure_region(self):
+        from outofsample._prior import top_region
+
+        hits = []
+        for seed in range(100):
+            pos, unl, c_true = self._scores(500, 2000, 0.2, seed)
+            res = top_region(pos, unl, alpha=0.1)
+            assert res.c_low <= res.c <= res.c_high
+            hits.append(res.c_low <= c_true <= res.c_high)
+        assert np.mean(hits) >= 0.85
+
+    def test_c_is_a_lower_bound_without_a_pure_region(self):
+        """No region holds only positives: c can only be underestimated."""
+        from outofsample._prior import top_region
+
+        above = []
+        for seed in range(30):
+            pos, unl, c_true = self._scores(1000, 3000, 0.3, seed, pure=False)
+            res = top_region(pos, unl)
+            assert res.c < c_true
+            above.append(res.c_low > c_true)
+        assert np.mean(above) <= 0.1
+
+    def test_only_the_ranking_matters(self):
+        from outofsample._prior import top_region
+
+        pos, unl, _c = self._scores(300, 900, 0.4, 0)
+        assert top_region(pos, unl) == top_region(np.exp(3 * pos), np.exp(3 * unl))
+
+    def test_constant_scores_give_the_labeled_share(self):
+        """No ranking: every row could be positive, so c is at most P(s=1)."""
+        from outofsample._prior import top_region
+
+        res = top_region(np.ones(50), np.ones(150))
+        assert res.rows == 200 and res.labeled == 50
+        assert res.c <= 0.25
+
+    def test_estimate_c_keeps_the_elkan_noto_estimators(self):
+        from outofsample._prior import estimate_c
+
+        pos, unl = np.array([0.2, 0.4, 0.9]), np.array([0.1, 0.3])
+        assert estimate_c(pos, unl, "e1") == pytest.approx(0.5)
+        assert estimate_c(pos, unl, "e3") == pytest.approx(0.9)
+        assert estimate_c(pos, unl, "quantile", 0.5) == pytest.approx(0.4)
+
+
+class TestPriorWithOverlappingClasses:
+    """The class prior is not overestimated when the classes overlap."""
+
+    def test_default_recovers_prior_and_c(self):
+        errors, c_errors = [], []
+        for seed in range(5):
+            X, s, y = make_overlap_data(seed=seed)
+            model = OOSPUClassifier(_base_est(), random_state=seed).fit(X, s)
+            errors.append(model.prior_ - y.mean())
+            c_errors.append(model.c_ - s.sum() / y.sum())
+        assert np.mean(np.abs(errors)) < 0.03
+        assert np.mean(np.abs(c_errors)) < 0.03
+
+    def test_defaults(self):
+        model = OOSPUClassifier(_base_est())
+        assert model.c_estimator == "top"
+        assert model.calibration_method == "isotonic"
+        X, s, _y = make_overlap_data(n=1000)
+        assert model.fit(X, s).c_estimator_ == "top"
+
+    def test_elkan_noto_mean_overestimates_the_prior(self):
+        """Documents why "e1" is no longer the default."""
+        X, s, y = make_overlap_data()
+        model = OOSPUClassifier(_base_est(), random_state=0, c_estimator="e1").fit(X, s)
+        assert model.prior_ - y.mean() > 0.1
+
+    def test_prior_interval_covers_the_truth(self):
+        hits = []
+        for seed in range(20):
+            X, s, y = make_overlap_data(n=2000, seed=seed)
+            model = OOSPUClassifier(_base_est(), random_state=seed, cv=3).fit(X, s)
+            lo, hi = model.prior_ci_
+            assert lo <= model.prior_ <= hi
+            assert model.c_ci_[0] <= model.c_ <= model.c_ci_[1]
+            hits.append(lo <= y.mean() <= hi)
+        assert np.mean(hits) >= 0.8
+
+    def test_prior_and_c_are_consistent(self):
+        """Under SCAR, P(s=1) = c * P(y=1)."""
+        X, s, _y = make_overlap_data(n=1500)
+        model = OOSPUClassifier(_base_est(), random_state=0, cv=3).fit(X, s)
+        assert model.prior_ * model.c_ == pytest.approx(s.mean())
+        assert model.prior_ci_[0] * model.c_ci_[1] == pytest.approx(s.mean())
+
+    def test_region_is_reported(self):
+        X, s, _y = make_overlap_data(n=1500)
+        model = OOSPUClassifier(_base_est(), random_state=0, cv=3).fit(X, s)
+        region = model.pu_validation_["c_region"]
+        assert 30 <= region["rows"] <= len(X)
+        assert 0 < region["labeled"] <= s.sum()
+
+    @pytest.mark.parametrize("method", ["weighted", "bagging"])
+    def test_other_methods_recover_c(self, method):
+        X, s, y = make_overlap_data(seed=1)
+        model = OOSPUClassifier(_base_est(), method=method, random_state=0, cv=3, n_bags=10)
+        model.fit(X, s)
+        assert abs(model.c_ - s.sum() / y.sum()) < 0.05
+        assert abs(model.prior_ - y.mean()) < 0.05
+
+    def test_bagging_probabilities_are_on_the_right_scale(self):
+        """Bag scores are corrected for the bag's class balance before c is applied."""
+        X, s, y = make_overlap_data(seed=2)
+        model = OOSPUClassifier(_base_est(), method="bagging", random_state=0, n_bags=10)
+        model.fit(X, s)
+        p = model.predict_proba(X)[:, 1]
+        assert abs(p.mean() - y.mean()) < 0.06
+        assert abs(model.oos_scores_.mean() - s.mean()) < 0.03
+
+    def test_warns_when_the_prior_is_poorly_determined(self):
+        rng = np.random.RandomState(0)
+        n = 400
+        X = pd.DataFrame({"id": np.arange(n), "a": rng.randn(n)})
+        y = (rng.rand(n) < 0.3).astype(int)  # unrelated to x: no ranking, no pure region
+        s = y * (rng.rand(n) < 0.3)
+        with pytest.warns(UserWarning, match="class prior is poorly determined"):
+            OOSPUClassifier(_base_est(), random_state=0, cv=3).fit(X, s)
+
+    def test_known_prior_does_not_warn(self):
+        rng = np.random.RandomState(0)
+        n = 400
+        X = pd.DataFrame({"id": np.arange(n), "a": rng.randn(n)})
+        y = (rng.rand(n) < 0.3).astype(int)
+        s = y * (rng.rand(n) < 0.3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            model = OOSPUClassifier(_base_est(), random_state=0, cv=3, prior=0.3).fit(X, s)
+        assert model.prior_ == 0.3
