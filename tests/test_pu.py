@@ -845,5 +845,6 @@ class TestPriorWithOverlappingClasses:
         s = y * (rng.rand(n) < 0.3)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            warnings.filterwarnings("ignore", message=".*rows of the rarest class")
             model = OOSPUClassifier(_base_est(), random_state=0, cv=3, prior=0.3).fit(X, s)
         assert model.prior_ == 0.3

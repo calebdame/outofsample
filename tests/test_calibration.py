@@ -5,9 +5,13 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import expit, logit
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 
+from outofsample import TimeFolds
 from outofsample._calibration import (
     OOSCalibratedClassifier,
     _fit_logistic,
@@ -452,30 +456,168 @@ class TestAutoCalibration:
         assert 0 <= score <= 1
 
 
-class TestAutoSelectionNotInSample:
-    """Regression test: 'auto' must select the calibration method by held-out
-    (CV) Brier score, not in-sample Brier. In-sample selection always favors
-    isotonic (the most flexible method) even when the true miscalibration is
-    a smooth parametric distortion that platt/beta/temperature capture better.
-    """
+class ScoreColumn(ClassifierMixin, BaseEstimator):
+    """Returns the first column as the probability of class 1, without learning."""
 
-    def test_auto_rejects_isotonic_on_sigmoid_distortion(self):
-        picks = []
-        for seed in (0, 1, 2, 3):
-            rng = np.random.RandomState(seed)
-            n = 150
-            p = rng.uniform(0.05, 0.95, n)
-            # True calibration map is a pure temperature/platt distortion
-            logits = np.log(p / (1 - p)) * 0.7
-            y = (rng.uniform(size=n) < 1 / (1 + np.exp(-logits))).astype(int)
-            model = OOSCalibratedClassifier(
-                LogisticRegression(), calibration_method="auto", random_state=seed
-            )
-            method, _cal = model._fit_auto_calibrator(p, y)
-            picks.append(method)
-        assert picks.count("isotonic") < len(picks), (
-            f"auto picked isotonic every time ({picks}); selection is in-sample-biased"
+    def fit(self, X, y):
+        self.classes_ = np.unique(y)
+        return self
+
+    def predict_proba(self, X):
+        p = np.asarray(X, dtype=float)[:, 0]
+        return np.column_stack([1 - p, p])
+
+    def predict(self, X):
+        return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+
+def _scores_with_truth(n, true_probability, seed=0):
+    """Scores ``p`` for which class 1 has the probability ``true_probability(p)``."""
+    rng = np.random.RandomState(seed)
+    p = rng.uniform(0.02, 0.98, n)
+    return p[:, None], (rng.uniform(size=n) < true_probability(p)).astype(int)
+
+
+class TestAutoCalibrationChoice:
+    """One method for all calibrators, chosen by the error on held-out rows."""
+
+    @staticmethod
+    def _fit(X, y, **kwargs):
+        kwargs = {"calibration_method": "auto", "random_state": 0, **kwargs}
+        return OOSCalibratedClassifier(ScoreColumn(), id_col=None, **kwargs).fit(X, y)
+
+    @staticmethod
+    def _methods(calibrator):
+        parts = calibrator if isinstance(calibrator, list) else [calibrator]
+        return {name for name, _fitted in parts}
+
+    def test_flexible_method_only_where_it_helps(self):
+        """In-sample selection would always take isotonic, the most flexible one."""
+
+        def flat(p):
+            return expit(0.7 * logit(p))
+
+        picks = [
+            self._fit(*_scores_with_truth(150, flat, seed)).best_calibration_method_
+            for seed in range(6)
+        ]
+        assert picks.count("isotonic") <= 2
+
+    def test_isotonic_for_a_step(self):
+        X, y = _scores_with_truth(5000, lambda p: np.where(p < 0.7, 0.1, 0.6))
+        assert self._fit(X, y).best_calibration_method_ == "isotonic"
+
+    @pytest.mark.parametrize("calibration_cv", ["cross", 3])
+    def test_every_calibrator_uses_the_reported_method(self, calibration_cv):
+        for seed in range(4):
+            X, y = _scores_with_truth(400, lambda p: expit(0.6 * logit(p) - 0.4), seed)
+            model = self._fit(X, y, calibration_cv=calibration_cv)
+            if calibration_cv == "cross":
+                used = [self._methods(c) for c in model.calibrators_]
+            else:
+                used = [self._methods(c) for fold in model._fold_cal_data_ for c, _rows in fold]
+            used.append(self._methods(model.general_calibrator_))
+            assert used == [{model.best_calibration_method_}] * len(used)
+
+    def test_multiclass_uses_one_method(self):
+        rng = np.random.RandomState(0)
+        X = rng.randn(400, 3)
+        y = (X + rng.randn(400, 3)).argmax(axis=1)
+        model = OOSCalibratedClassifier(
+            LogisticRegression(max_iter=1000), id_col=None, calibration_method="auto"
+        ).fit(X, y)
+        used = [self._methods(c) for c in [*model.calibrators_, model.general_calibrator_]]
+        assert used == [{model.best_calibration_method_}] * len(used)
+
+    def test_time_folds_choose_on_the_first_block(self):
+        """Later rows must not influence the scores of earlier ones."""
+        X, y = _scores_with_truth(900, lambda p: expit(0.6 * logit(p)))
+        frame = pd.DataFrame({"p": X[:, 0], "t": np.arange(900)})
+        other = y.copy()
+        other[600:] = 1 - other[600:]
+        cv = TimeFolds("t", n_splits=5)
+        first = self._fit(frame, y, cv=cv)
+        second = self._fit(frame, other, cv=cv)
+        assert first.best_calibration_method_ == second.best_calibration_method_
+        early = frame.iloc[:600]
+        np.testing.assert_array_equal(first.predict_proba(early), second.predict_proba(early))
+
+
+@pytest.mark.parametrize("temperature", [0.2, 1.0, 5.0])
+def test_temperature_is_recovered(temperature):
+    X, y = _scores_with_truth(20_000, lambda p: expit(logit(p) / temperature))
+    _name, fitted = fit_single_calibrator(X[:, 0], y, "temperature")
+    assert fitted == pytest.approx(temperature, rel=0.1)
+
+
+def test_unknown_method_is_refused_before_the_models_are_fitted():
+    class NeverFit(LogisticRegression):
+        def fit(self, X, y, sample_weight=None):
+            raise AssertionError("fitted")
+
+    X, y = _scores_with_truth(100, lambda p: p)
+    with pytest.raises(ValueError, match="Unknown calibration_method 'isotonik'"):
+        OOSCalibratedClassifier(NeverFit(), id_col=None, calibration_method="isotonik").fit(X, y)
+    with pytest.raises(ValueError, match="binary classification only"):
+        OOSCalibratedClassifier(NeverFit(), id_col=None, calibration_method="venn-abers").fit(
+            X, np.arange(100) % 3
         )
+
+
+class TestFewCasesWarning:
+    """Calibrators with few rows of the rarest class shuffle the ranking of rows."""
+
+    @staticmethod
+    def _data(n_positive, n=1000):
+        y = np.zeros(n, dtype=int)
+        y[np.linspace(0, n - 1, n_positive).astype(int)] = 1
+        rng = np.random.RandomState(0)
+        return np.clip(0.05 + 0.1 * y + 0.03 * rng.randn(n), 0.001, 0.999)[:, None], y
+
+    @pytest.mark.parametrize(
+        ("n_positive", "method", "calibration_cv", "warns"),
+        [
+            (30, "platt", "cross", True),  # 24 per calibrator
+            (35, "platt", "cross", False),
+            (35, "isotonic", "cross", True),
+            (130, "isotonic", "cross", False),
+            (130, "platt", 3, True),  # 17 per calibrator
+            (200, "platt", 3, False),
+        ],
+    )
+    def test_warning(self, n_positive, method, calibration_cv, warns):
+        model = OOSCalibratedClassifier(
+            ScoreColumn(),
+            id_col=None,
+            calibration_method=method,
+            calibration_cv=calibration_cv,
+            random_state=0,
+        )
+        X, y = self._data(n_positive)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.fit(X, y)
+        assert any("rarest class" in str(w.message) for w in caught) == warns
+
+    def test_ranking_of_training_rows_suffers(self):
+        """The reason for the warning; new rows keep their ranking."""
+        loss = {30: [], 400: []}
+        for n_positive, values in loss.items():
+            for seed in range(10):
+                rng = np.random.RandomState(seed)
+                y = (np.arange(4000) < n_positive).astype(int)
+                X = expit(rng.randn(4000) + y - 4)[:, None]
+                model = OOSCalibratedClassifier(
+                    ScoreColumn(), id_col=None, calibration_method="platt", random_state=seed
+                ).fit(X, y)
+                raw = roc_auc_score(y, X[:, 0])
+                values.append(raw - roc_auc_score(y, model.predict_proba(X)[:, 1]))
+                X_new = X + 1e-3
+                assert roc_auc_score(y, model.predict_proba(X_new)[:, 1]) == pytest.approx(
+                    raw, abs=1e-4
+                )
+        assert np.mean(loss[30]) > 0.002
+        assert abs(np.mean(loss[400])) < 0.001
 
 
 class TestBoostedTrees:
