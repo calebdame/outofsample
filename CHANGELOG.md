@@ -37,6 +37,7 @@
 - `load_model(path, name=...)` finds the only version, and models saved under names such as `"final"` can be found. Loaded models keep `scoring`
 - Conformal ranks are no longer one too high through rounding (e.g. n=9, alpha=0.7), and `OOSConformalQuantileRegressor.predict` returns the midpoint of the quantile models where the interval is infinite, not NaN
 - `group_col` works with IDs that occur in several groups: these groups share a fold. `fit` used to refuse such data
+- `interval_method="cv_plus"` scores training rows with the model that held them out. It used all fold models, most of which were trained on the row, so the coverage on training data was up to 1.0
 
 ### Changed
 
