@@ -15,6 +15,7 @@
 - `OOSPUClassifier(method="bagging")` scores no row in-sample any more. Rows that landed in every bag, for example all unlabeled rows when there are fewer of them than labeled positives, were scored by models trained on them. Each ID is now left out of at least one bag, and a bag takes at most 80% of the unlabeled rows
 - `OOSPUClassifier(method="weighted")` keeps groups together in its second stage as well
 - Bagging `OOSPUClassifier` models trained on repeated IDs use the right out-of-bag models after `save_model`/`load_model`
+- `calibration_cv=<int>`/`"hybrid"` and `conformal_cv=<int>` keep rows that share an ID or a group in the same sub-fold. A row was calibrated by a calibrator that had seen other rows of its ID (AUC 0.59 on noise with six rows per ID), and conformal margins contained the residuals of the same ID
 
 ### Changed
 
