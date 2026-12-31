@@ -243,12 +243,11 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
 
         # Meta level: fold-k meta-model trained on rows outside fold k
         self.meta_models_ = []
+        if self.nested:
+            Z_inner = self._inner_meta_features(X_features, y_arr, fold_rows)
         for k in range(n_folds):
             train = np.flatnonzero(fold_of_row != k)
-            if self.nested:
-                Z_train = self._inner_meta_features(X_features, y_arr, fold_of_row, k, n_folds)
-            else:
-                Z_train = Z_outer[train]
+            Z_train = Z_inner[k] if self.nested else Z_outer[train]
             meta_X = self._meta_input(Z_train, X_features.iloc[train])
             self.meta_models_.append(clone(final).fit(meta_X, y_arr[train]))
         self.final_estimator_ = clone(final).fit(self._meta_input(Z_outer, X_features), y_arr)
@@ -304,37 +303,41 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         return fold_of_row
 
     def _inner_meta_features(
-        self,
-        X_features: pd.DataFrame,
-        y_arr: np.ndarray,
-        fold_of_row: np.ndarray,
-        k: int,
-        n_folds: int,
-    ) -> np.ndarray:
-        """Cross-fitted base predictions for the rows outside fold ``k``.
+        self, X_features: pd.DataFrame, y_arr: np.ndarray, fold_rows: list[np.ndarray]
+    ) -> list[np.ndarray]:
+        """Cross-fitted base predictions for the training rows of every meta-model.
 
-        Fold ``j`` (``j != k``) is predicted by base models fitted on the
-        folds outside ``{k, j}``, so no model producing these meta-features
-        has seen fold ``k``.
+        In the features for meta-model ``k``, fold ``j`` (``j != k``) is
+        predicted by base models fitted on the folds outside ``{k, j}``, so
+        none of them has seen fold ``k``. The same model serves meta-model
+        ``j`` for fold ``k``: K(K-1)/2 fits per base estimator.
+
+        Returns:
+            For every fold ``k``, the features of the rows outside it.
         """
-        rows = np.flatnonzero(fold_of_row != k)
-        sub_folds = fold_of_row[rows]
-        parts = []
+        n_folds = len(fold_rows)
+        n_samples = len(X_features)
+        fold_of_row = np.empty(n_samples, dtype=np.int64)
+        for k, rows in enumerate(fold_rows):
+            fold_of_row[rows] = k
+        per_estimator = []
         for (_name, est), method in zip(self.estimators or [], self.stack_methods_, strict=True):
-            z: np.ndarray | None = None
-            for j in range(n_folds):
-                if j == k:
-                    continue
-                pred_pos = np.flatnonzero(sub_folds == j)
-                train = rows[sub_folds != j]
-                model = clone(est).fit(X_features.iloc[train], y_arr[train])
-                out = self._base_output(model, method, X_features.iloc[rows[pred_pos]])
-                if z is None:
-                    z = np.empty((len(rows), out.shape[1]), dtype=float)
-                z[pred_pos] = out
-            assert z is not None
-            parts.append(z)
-        return np.hstack(parts)
+            features: list[Any] = [None] * n_folds
+            for k in range(n_folds):
+                for j in range(k + 1, n_folds):
+                    train = np.flatnonzero((fold_of_row != k) & (fold_of_row != j))
+                    model = clone(est).fit(X_features.iloc[train], y_arr[train])
+                    for outer, held_out in ((k, j), (j, k)):
+                        rows = fold_rows[held_out]
+                        out = self._base_output(model, method, X_features.iloc[rows])
+                        if features[outer] is None:
+                            features[outer] = np.empty((n_samples, out.shape[1]), dtype=float)
+                        features[outer][rows] = out
+            per_estimator.append(features)
+        return [
+            np.hstack([features[k] for features in per_estimator])[fold_of_row != k]
+            for k in range(n_folds)
+        ]
 
     def _base_output(self, model: Any, method: str, X: pd.DataFrame) -> np.ndarray:
         """Meta-feature columns produced by one base model."""
@@ -506,7 +509,7 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
     a meta-model (``final_estimator``). Every training row is scored by a
     path in which no model saw that row's fold: the fold-``k`` meta-model
     is trained on base predictions cross-fitted without fold ``k``
-    (``nested=True``, ``K * (K - 1)`` extra base fits per estimator). Rows
+    (``nested=True``, ``K * (K - 1) / 2`` extra base fits per estimator). Rows
     with unseen IDs use the base general models and a general meta-model.
 
     Args:

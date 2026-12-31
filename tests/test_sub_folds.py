@@ -62,8 +62,11 @@ def test_no_unit_in_two_sub_folds(unit):
     _fit(model, X, y)
     row_of_position = np.concatenate(model.oos_regressor_.oos_index_)
     sub_folds = {}
-    for position, sub_fold in model._oos_to_subfold_.items():
-        sub_folds.setdefault(code[row_of_position[position]], set()).add(sub_fold)
+    for fold, parts in enumerate(model._fold_quantile_data_):
+        for sub_fold, (_quantile, positions) in enumerate(parts):
+            for position in positions:
+                unit_folds = sub_folds.setdefault(code[row_of_position[position]], set())
+                unit_folds.add((fold, sub_fold))
     assert len(sub_folds) == 100
     assert all(len(s) == 1 for s in sub_folds.values())
 

@@ -133,10 +133,11 @@ def test_meta_features_of_meta_training_are_cross_fitted():
     ).fit(X, y)
     folds = np.array([stack.id_to_fold_[i] for i in X["id"]])
     feats = X.drop(columns=["id"])
-    for k in range(4):
-        n_before = len(_REGISTRY)
-        Z = _OOSStackingBase._inner_meta_features(stack, feats, y, folds, k, 4)
-        assert len(_REGISTRY) == n_before + 3
+    n_before = len(_REGISTRY)
+    fold_rows = [np.flatnonzero(folds == k) for k in range(4)]
+    features = _OOSStackingBase._inner_meta_features(stack, feats, y, fold_rows)
+    assert len(_REGISTRY) == n_before + 6  # one model per pair of folds
+    for k, Z in enumerate(features):
         fold_ids = set(X["id"][folds == k].tolist())
         assert not (_ids_seen_by(Z.ravel()) & fold_ids)
         # and each row's meta-feature comes from a model that never saw it

@@ -51,8 +51,11 @@ def coverage_curve(
     alpha_grid = _DEFAULT_ALPHAS if alphas is None else tuple(alphas)
     y_arr = validate_target(y, single_output_for=type(model).__name__)
     rows = []
+    parts = model._interval_parts(X, ids)  # the models predict once for all alphas
     for a in alpha_grid:
-        intervals = model.predict_interval(X, ids=ids, alpha=a)
+        if not 0 < a < 1:
+            raise ValueError(f"alpha must be in (0, 1), got {a}")
+        intervals = model._interval_from_parts(parts, a)
         covered = (y_arr >= intervals[:, 0]) & (y_arr <= intervals[:, 1])
         rows.append(
             {

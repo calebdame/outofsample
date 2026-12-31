@@ -33,12 +33,13 @@ from ._routing import (
     subfold_splits,
     unit_codes,
 )
-from ._rows import Rows, predict_rows, route_rows, route_subfolds, subfold_maps
+from ._rows import Rows, predict_rows, record_subfolds, route_rows, route_subfolds
 from ._sklearn import WrapperTagsMixin, merge_sample_weight
 from ._validation import (
     reset_fitted_state,
     validate_target,
 )
+from ._venn_abers import venn_abers_interval, venn_abers_table
 
 _PLATT_ALIASES = frozenset({"sigmoid", "platt"})
 
@@ -378,8 +379,8 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
         # For each fold, build sub-fold calibrators
         # Store: per fold, a list of (calibrator, sub_fold_mask) pairs
         self._fold_cal_data_: list[list[tuple[Any, np.ndarray]]] = []
-        # Map each OOS sample (by its position in the oos arrays) to its sub-fold calibrator
-        self._oos_to_cal_: np.ndarray = np.empty(len(oos_probs), dtype=int)
+        # Number fold * cv_cal + sub_fold of every OOS sample
+        codes = oos_fold_indices * cv_cal
 
         rng = np.random.RandomState(self.random_state)
         oos_units = unit_codes(oos_ids, oos_groups)
@@ -399,7 +400,6 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                     oos_probs[other], oos_y[other], _take(oos_w, other), is_binary
                 )
                 self._fold_cal_data_.append([(cal, fold_indices)])
-                self._oos_to_cal_[fold_indices] = 0
                 continue
 
             sub_fold_cals: list[tuple[Any, np.ndarray]] = []
@@ -416,18 +416,13 @@ class OOSCalibratedClassifier(WrapperTagsMixin, ClassifierMixin, MetaEstimatorMi
                     is_binary,
                 )
                 sub_fold_cals.append((calibrator, cal_test_pos))
-                self._oos_to_cal_[cal_test_pos] = sub_j
+                codes[cal_test_pos] += sub_j
 
             self._fold_cal_data_.append(sub_fold_cals)
 
         self._calibration_mode_ = "cv_calibrate"
 
-        # ID and group to (fold, sub_fold) maps for predict-time routing
-        self._id_to_subfold_, self._group_to_subfold_ = subfold_maps(
-            oos_ids,
-            oos_groups,
-            list(zip(oos_fold_indices.tolist(), self._oos_to_cal_.tolist(), strict=True)),
-        )
+        record_subfolds(self, oos_ids, oos_groups, codes, cv_cal)
 
     # ------------------------------------------------------------------
     # Predict
@@ -900,11 +895,17 @@ def fit_single_calibrator(
         return ("temperature", result.x)
 
     if method == "venn-abers":
-        # The calibrator is the calibration data itself, sorted by score;
-        # prediction refits isotonic with the test point forced to 0 and 1
+        # Isotonic regression with the test point added as 0 and as 1, as a
+        # table over all possible positions of the test point
         order = np.argsort(p, kind="stable")
-        data = (np.asarray(p, dtype=float)[order], np.asarray(y, dtype=float)[order])
-        return ("venn-abers", data if weight is None else (*data, weight[order]))
+        return (
+            "venn-abers",
+            venn_abers_table(
+                np.asarray(p, dtype=float)[order],
+                np.asarray(y, dtype=float)[order],
+                None if weight is None else weight[order],
+            ),
+        )
 
     raise ValueError(
         f"Unknown calibration_method '{method}'. "
@@ -948,200 +949,3 @@ def apply_single_calibrator(calibrator: tuple[str, Any], p: np.ndarray) -> np.nd
         return p1 / np.clip(1 - p0 + p1, 1e-12, None)
 
     raise ValueError(f"Unknown calibrator method: {method}")
-
-
-def venn_abers_interval(
-    calibrator: tuple[str, Any], p: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Venn-ABERS probability interval [p0, p1] for each test score.
-
-    For a test score t, ``p0`` (``p1``) is the value at t of the isotonic
-    regression fitted on the calibration pairs plus (t, 0) (plus (t, 1)).
-    The pair brackets the calibrated probability without a symmetry
-    assumption.
-
-    Instead of refitting an isotonic regression per test score, the values
-    are read off the cumulative sum diagram (CSD) of the calibration data
-    (Vovk, Petej & Fedorova, 2015): the isotonic value at the added point
-    is the slope of the bridge between the lower convex hull of the CSD
-    prefix left of t and the hull of the suffix right of t shifted by the
-    added point, ``max_p min_q slope(p, q + (1, label))``. Both hull
-    families are built once in O(n); each test score is then answered with
-    nested binary-lifting searches over the hulls, vectorized across test
-    scores — O(n log n + U log^2 n) overall versus O(U * n log n) for
-    refitting. Calibration ties are pooled like ``IsotonicRegression``
-    (a test score within its tie tolerance of a calibration score joins
-    that score's block), so the result matches the refitting definition
-    up to floating-point rounding.
-
-    Args:
-        calibrator: ``("venn-abers", (sorted_scores, sorted_labels))``, with
-            the sample weights as third array if there were any.
-        p: 1D array of raw probabilities to calibrate.
-
-    Returns:
-        Tuple ``(p0, p1)`` of arrays aligned with ``p``.
-    """
-    _method, (cal_scores, cal_labels, *cal_weights) = calibrator
-    cal_scores = np.asarray(cal_scores, dtype=float)
-    cal_labels = np.asarray(cal_labels, dtype=float)
-    p = np.asarray(p, dtype=float)
-
-    # Pool calibration ties into blocks exactly like IsotonicRegression's
-    # _make_unique: a new block starts once a score is >= eps above the
-    # current block's first score
-    xs, weights, sums = _pool_ties(cal_scores, cal_labels, *cal_weights)
-    # Cumulative sum diagram C_0..C_m: (cumulative weight, cumulative label sum)
-    cum_w = np.concatenate([[0.0], np.cumsum(weights)])
-    cum_y = np.concatenate([[0.0], np.cumsum(sums)])
-    prv_jumps = _jump_table(_hull_links(cum_w, cum_y, reverse=False))
-    nxt_jumps = _jump_table(_hull_links(cum_w, cum_y, reverse=True))
-
-    # Position of each test score: CSD prefix C_0..C_left lies left of it,
-    # the suffix C_right..C_m right of it (a tie merges with its block)
-    pos = np.searchsorted(xs, p, side="left")
-    tie_prev = np.zeros(len(p), dtype=bool)
-    has_prev = pos > 0
-    tie_prev[has_prev] = (p[has_prev] - xs[pos[has_prev] - 1]) < _VA_TIE_EPS
-    tie_next = np.zeros(len(p), dtype=bool)
-    has_next = pos < len(xs)
-    tie_next[has_next] = (xs[pos[has_next]] - p[has_next]) < _VA_TIE_EPS
-    left = np.where(tie_prev, pos - 1, pos)
-    right = np.where(tie_prev | tie_next, left + 1, left)
-
-    p0 = _va_bridge_slope(cum_w, cum_y, left, right, 0.0, prv_jumps, nxt_jumps)
-    p1 = _va_bridge_slope(cum_w, cum_y, left, right, 1.0, prv_jumps, nxt_jumps)
-    # Numerical safety: theory gives p0 <= p1
-    return np.minimum(p0, p1), np.maximum(p0, p1)
-
-
-# IsotonicRegression treats X values closer than this as ties
-_VA_TIE_EPS = float(np.finfo(np.float64).resolution)
-
-
-def _pool_ties(
-    scores: np.ndarray, labels: np.ndarray, sample_weight: np.ndarray | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pool sorted scores into tie blocks: (block score, weight, label sum)."""
-    n = len(scores)
-    if n == 0:
-        return np.empty(0), np.empty(0), np.empty(0)
-    # Run starts depend on the first score of the current run, so this is a
-    # sequential scan; with exact ties only it reduces to np.unique
-    starts = [0]
-    current = scores[0]
-    for j, x in enumerate(scores.tolist()):
-        if x - current >= _VA_TIE_EPS:
-            starts.append(j)
-            current = x
-    start_idx = np.asarray(starts, dtype=np.intp)
-    if sample_weight is not None:
-        weights = np.add.reduceat(sample_weight, start_idx)
-        return scores[start_idx], weights, np.add.reduceat(labels * sample_weight, start_idx)
-    weights = np.diff(np.append(start_idx, n)).astype(float)
-    return scores[start_idx], weights, np.add.reduceat(labels, start_idx)
-
-
-def _hull_links(cum_w: np.ndarray, cum_y: np.ndarray, *, reverse: bool) -> np.ndarray:
-    """Lower convex hull links of every CSD prefix (or suffix).
-
-    Built with one monotone-chain pass. Forward (``reverse=False``), the
-    hull of the prefix ending at ``i`` is ``i, link[i], link[link[i]], ...``
-    down to 0; reversed, the hull of the suffix starting at ``i`` is
-    ``i, link[i], ...`` up to the last point. End points link to themselves.
-    """
-    n_points = len(cum_w)
-    link = np.empty(n_points, dtype=np.intp)
-    w, y = cum_w.tolist(), cum_y.tolist()
-    stack: list[int] = []
-    for i in range(n_points - 1, -1, -1) if reverse else range(n_points):
-        while len(stack) >= 2:
-            b, c = stack[-1], stack[-2]
-            # x order is (lo, b, hi); drop b unless strictly below lo -> hi
-            lo, hi = (i, c) if reverse else (c, i)
-            if (w[b] - w[lo]) * (y[hi] - y[lo]) - (y[b] - y[lo]) * (w[hi] - w[lo]) <= 0:
-                stack.pop()
-            else:
-                break
-        link[i] = stack[-1] if stack else i
-        stack.append(i)
-    return link
-
-
-def _jump_table(link: np.ndarray) -> list[np.ndarray]:
-    """Binary-lifting table: ``table[k][i]`` follows ``link`` 2**k times from i."""
-    table = [link]
-    while (1 << len(table)) < len(link):
-        table.append(table[-1][table[-1]])
-    return table
-
-
-def _va_tangent(
-    cum_w: np.ndarray,
-    cum_y: np.ndarray,
-    p: np.ndarray,
-    right: np.ndarray,
-    label: float,
-    nxt_jumps: list[np.ndarray],
-) -> np.ndarray:
-    """Smallest slope from C_p to the suffix hull from ``right`` shifted by (1, label).
-
-    Along a convex chain the slope from an outside point to the chain's
-    vertices first decreases, then increases, so the minimizing vertex is
-    found by binary lifting on "the next vertex still lowers the slope".
-    """
-    nxt = nxt_jumps[0]
-    px, py = cum_w[p], cum_y[p]
-
-    def slope(q: np.ndarray) -> np.ndarray:
-        return (cum_y[q] + label - py) / (cum_w[q] + 1.0 - px)
-
-    def improves(q: np.ndarray) -> np.ndarray:
-        return slope(nxt[q]) < slope(q)
-
-    q = right.copy()
-    move = improves(q)
-    for jump in reversed(nxt_jumps):
-        candidate = jump[q]
-        q = np.where(move & improves(candidate), candidate, q)
-    q = np.where(move, nxt[q], q)
-    return slope(q)
-
-
-def _va_bridge_slope(
-    cum_w: np.ndarray,
-    cum_y: np.ndarray,
-    left: np.ndarray,
-    right: np.ndarray,
-    label: float,
-    prv_jumps: list[np.ndarray],
-    nxt_jumps: list[np.ndarray],
-) -> np.ndarray:
-    """Isotonic value at an added (t, label): ``max_p min_q slope(C_p, C_q + (1, label))``.
-
-    ``p`` ranges over the prefix hull ending at ``left`` and ``q`` over the
-    suffix hull starting at ``right``. The maximizing ``p`` is the left end
-    of the bridge between the two hulls: walking the prefix hull leftwards
-    from ``left``, it is the first vertex whose incoming hull edge is no
-    steeper than its own tangent slope to the suffix hull (all vertices
-    further left satisfy this too), found by binary lifting.
-    """
-    prv = prv_jumps[0]
-
-    def bridge_reached(p: np.ndarray, rgt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        tangent = _va_tangent(cum_w, cum_y, p, rgt, label, nxt_jumps)
-        prev = prv[p]
-        first = prev == p
-        run = np.where(first, 1.0, cum_w[p] - cum_w[prev])
-        edge = np.where(first, -np.inf, (cum_y[p] - cum_y[prev]) / run)
-        return edge <= tangent, tangent
-
-    reached, value = bridge_reached(left, right)
-    if not reached.all():
-        idx = np.flatnonzero(~reached)
-        p, rgt = left[idx], right[idx]
-        for jump in reversed(prv_jumps):
-            candidate = jump[p]
-            p = np.where(~bridge_reached(candidate, rgt)[0], candidate, p)
-        value[idx] = _va_tangent(cum_w, cum_y, prv[p], rgt, label, nxt_jumps)
-    return value

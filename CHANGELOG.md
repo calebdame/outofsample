@@ -52,6 +52,7 @@
 - `OOSConformalClassifier` scores a label with the probability ranked above it, without its own probability, when `randomized=False` (APS and RAPS). Coverage stays guaranteed and the sets get much smaller for confident models: a label with probability 1 used to have the worst possible score, so random forests got sets of nearly all classes
 - `scoring="log_loss"` reports the log loss itself, not its negative (use `"neg_log_loss"` for that)
 - With explicit `ids=`, a column named `id_col` in `X` is dropped and not used as a feature
+- Faster, with the same results: Venn-ABERS prediction (a lookup table built in `fit`; 1 million rows took 20 s and take 0.3 s), CV+ intervals (a search over sorted residuals), `coverage_curve` (the models predict once for all alphas), nested stacking (half as many inner fits), sub-fold routing, checks of string IDs, and precision, recall and F1. Calibrated and conformal models with integer `calibration_cv`/`conformal_cv` are smaller on disk. Files from 1.1.0 can still be read
 
 ## 1.1.0 (2026-12-04)
 

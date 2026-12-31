@@ -116,8 +116,10 @@ def _temporal_key(value: Any) -> Any:
 
 def has_duplicate_ids(ids: np.ndarray) -> bool:
     """True if two rows share an ID (compared like the routing keys)."""
-    if ids.dtype.kind in "biufUS":
+    if ids.dtype.kind in "biuf":
         return len(np.unique(ids)) != len(ids)
+    if ids.dtype.kind in "US":
+        ids = ids.astype(object)  # hashing strings is faster than sorting them
     return len(set(id_keys(ids))) != len(ids)
 
 
@@ -278,6 +280,11 @@ def migrate_fitted_state(estimator: Any) -> None:
         # The recorded kind describes the IDs, not the groups
         migrated = migrate_id_map(mapping, None if name == "group_to_fold_" else kind)
         state[name] = migrated
+        if name == "_id_to_subfold_" and isinstance(next(iter(migrated.values())), (tuple, list)):
+            # (fold, sub_fold) pairs
+            n_sub = 1 + max(sub for _fold, sub in migrated.values())
+            state["_n_sub_"] = n_sub
+            state[name] = {key: fold * n_sub + sub for key, (fold, sub) in migrated.items()}
         if name in ("id_to_fold_", "_bag_id_to_row_"):
             state["_id_kind_"] = id_kind(_object_array(migrated))
 
