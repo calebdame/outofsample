@@ -636,3 +636,42 @@ class TestSmallFoldCalibration:
         (method, cal), _positions = model._fold_cal_data_[fold0][0]
         assert method == "platt"
         np.testing.assert_allclose(cal.coef_, ref.coef_)
+
+
+class TestBinaryLabelValues:
+    """Calibration depends on the classes, not on how they are spelled."""
+
+    METHODS = ("platt", "beta", "isotonic", "temperature", "venn-abers", "auto")
+
+    @staticmethod
+    def _data():
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame(rng.randn(300, 3), columns=list("abc"))
+        X["id"] = np.arange(300)
+        return X, (X["a"] + rng.randn(300) > 0.5).to_numpy().astype(int)
+
+    @pytest.mark.parametrize("calibration_cv", ["cross", 2, "hybrid"])
+    @pytest.mark.parametrize("method", METHODS)
+    @pytest.mark.parametrize(
+        "labels", [(1, 2), (-1, 1), (0, 2), ("no", "yes"), (False, True), (0.0, 1.0)], ids=str
+    )
+    def test_same_probabilities_as_zero_one_labels(self, labels, method, calibration_cv):
+        X, y = self._data()
+
+        def fit(target):
+            return OOSCalibratedClassifier(
+                LogisticRegression(),
+                cv=3,
+                random_state=0,
+                calibration_method=method,
+                calibration_cv=calibration_cv,
+            ).fit(X, target)
+
+        reference = fit(y)
+        model = fit(np.array(labels)[y])
+        probs = model.predict_proba(X)
+        assert probs.min() >= 0 and probs.max() <= 1
+        np.testing.assert_allclose(probs, reference.predict_proba(X))
+        np.testing.assert_array_equal(model.predict(X), np.array(labels)[reference.predict(X)])
+        if method == "auto":
+            assert model.best_calibration_method_ == reference.best_calibration_method_

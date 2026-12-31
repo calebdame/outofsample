@@ -587,7 +587,9 @@ class OOSCalibratedClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator
 
         if is_binary:
             p = probs[:, 1] if probs.ndim == 2 else probs
-            return self._fit_single_calibrator(p, y, method)
+            # Calibrators regress on 0/1; column 1 is the probability of classes_[1]
+            y_binary = (y == self.classes_[1]).astype(int)
+            return self._fit_single_calibrator(p, y_binary, method)
         else:
             if method == "venn-abers":
                 raise ValueError(
