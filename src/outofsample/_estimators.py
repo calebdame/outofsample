@@ -28,6 +28,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
+from ._new_rows import AverageModel, averages, check_new_rows
 from ._parallel import run_tasks
 from ._prediction import align_output, dispatch_predict, drop_unscored, routing_stats
 from ._refresh import record_refresh_state, refresh_impl, row_fingerprints
@@ -144,6 +145,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         """Initialize the OOS base estimator.
 
@@ -159,6 +161,9 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             verbose: 0 = silent, 1 = progress bar (requires tqdm).
             n_jobs: Number of folds fitted at the same time, in threads (-1: all
                 cores). None fits them one after the other.
+            new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+                is one general model trained on all rows. ``"average"`` is the mean
+                of the fold models; no general model is trained.
             scoring: Metrics to compute: a metric name, a list of names, a dict
                 mapping display names to names or to metric functions
                 ``f(y_true, y_pred) -> float``, or None for defaults. sklearn
@@ -189,9 +194,10 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
-        return hasattr(self, "general_model_")
+        return hasattr(self, "models_")
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
@@ -296,6 +302,7 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             )
         reset_fitted_state(self)
         # Separate features, IDs and groups
+        check_new_rows(self)
         rows = fit_rows(self, X, ids)
         X_features, id_array, groups = rows
         y_arr = validate_target(y)
@@ -377,12 +384,14 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
             return model, model.predict(X_oos), probs
 
         # The general model takes longest, so it goes first
-        general, *folds = run_tasks(
-            [partial(fit_model, None), *(partial(fit_fold, *split) for split in splits)],
-            self.n_jobs,
-            progress="Training models" if self.verbose >= 1 else None,
+        tasks: list[Any] = [partial(fit_fold, *split) for split in splits]
+        if self.new_rows == "global":
+            tasks.insert(0, partial(fit_model, None))
+        fitted = run_tasks(
+            tasks, self.n_jobs, progress="Training models" if self.verbose >= 1 else None
         )
-        self.general_model_ = general
+        folds = fitted[-len(splits) :]
+        self.general_model_: Any = fitted[0] if self.new_rows == "global" else None
         self.models_ = [model for model, _preds, _probs in folds]
         all_true = [y_arr[oos_idx] for _train, oos_idx in splits]
         all_pred = [preds for _model, preds, _probs in folds]
@@ -675,26 +684,47 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
         """Fold of every row of X; X must have been checked by a prediction call."""
         return route_rows(self, predict_rows(self, X, ids, check=False))
 
-    def _dispatch(self, X: Any, ids: Any | None, method: str) -> np.ndarray:
-        """Call ``method`` of the model each row is routed to."""
+    def _dispatch(
+        self, X: Any, ids: Any | None, method: str, *, adjust: Any | None = None
+    ) -> np.ndarray:
+        """Call ``method`` of the model each row is routed to.
+
+        ``adjust`` is applied to the output of every fold model before new
+        rows are averaged (``new_rows="average"``).
+        """
         check_is_fitted(self)
-        if not hasattr(self.general_model_, method):
+        if not hasattr(self.models_[0], method):
             raise AttributeError(
                 f"The underlying estimator {type(self.estimator).__name__} "
                 f"does not implement {method}"
             )
         rows = predict_rows(self, X, ids)
         folds = route_rows(self, rows)
+        classes = getattr(self, "classes_", None)
+        average = averages(self)
         result = dispatch_predict(
             self.models_,
-            self.general_model_,
+            AverageModel(self.models_, classes, adjust) if average else self.general_model_,
             rows.features,
             folds,
             method,
-            classes=getattr(self, "classes_", None),
+            classes=classes,
         )
-        self.last_routing_ = routing_stats(folds, len(self.models_))
+        self.last_routing_ = routing_stats(folds, len(self.models_), self.new_rows)
         return result
+
+    def _any_model(self) -> Any:
+        """A fitted model that shows what the estimator can do."""
+        return self.models_[0] if self.general_model_ is None else self.general_model_
+
+    def _attribute_of_general(self, name: str) -> Any:
+        check_is_fitted(self)
+        if self.general_model_ is None:
+            raise AttributeError(
+                f"{name} belongs to the general model, which new_rows='average' does not train. "
+                "Read it from the fold models in models_."
+            )
+        return getattr(_last_step(self.general_model_), name)
 
     def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
         """Return feature names seen during ``fit``.
@@ -741,20 +771,17 @@ class _OOSBase(WrapperTagsMixin, BaseEstimator):
     @property
     def feature_importances_(self) -> np.ndarray:
         """Feature importances from the general model (tree-based estimators)."""
-        check_is_fitted(self)
-        return _last_step(self.general_model_).feature_importances_
+        return self._attribute_of_general("feature_importances_")
 
     @property
     def coef_(self) -> np.ndarray:
         """Coefficients from the general model (linear estimators)."""
-        check_is_fitted(self)
-        return _last_step(self.general_model_).coef_
+        return self._attribute_of_general("coef_")
 
     @property
     def intercept_(self) -> np.ndarray:
         """Intercept from the general model (linear estimators)."""
-        check_is_fitted(self)
-        return _last_step(self.general_model_).intercept_
+        return self._attribute_of_general("intercept_")
 
     # ------------------------------------------------------------------
     # Additional sklearn-compatible methods
@@ -839,6 +866,11 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
     n_jobs : int or None, default=None
         Number of models fitted at the same time, in threads (-1: all cores).
         None fits them one after the other.
+    new_rows : {"global", "average"}, default="global"
+        Which model scores rows with unseen IDs: ``"global"`` is one general
+        model trained on all rows, ``"average"`` the mean of the fold models
+        (no general model is trained). Can be changed to ``"average"`` after
+        the fit with ``set_params``.
     scoring : str, list, dict, or None, default=None
         Metrics to compute on OOS folds: a metric name, a list of names, or
         a dict mapping display names to names or to metric functions
@@ -855,8 +887,8 @@ class OOSClassifier(ClassifierMixin, MetaEstimatorMixin, _OOSBase):
     ----------
     models_ : list
         Trained fold models.
-    general_model_ : estimator
-        Model trained on all data.
+    general_model_ : estimator or None
+        Global model trained on all data (None with ``new_rows="average"``).
     id_to_fold_ : dict
         Mapping from ID to fold index. Dates and datetimes are stored as
         ``datetime.datetime`` keys (in UTC when time-zone-aware).
@@ -987,6 +1019,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
     n_jobs : int or None, default=None
         Number of models fitted at the same time, in threads (-1: all cores).
         None fits them one after the other.
+    new_rows : {"global", "average"}, default="global"
+        See ``OOSClassifier``.
     scoring : str, list, dict, or None, default=None
         Metrics to compute on OOS folds. ``None`` uses defaults.
     group_col : str or None, default=None
@@ -1001,8 +1035,8 @@ class OOSRegressor(RegressorMixin, MetaEstimatorMixin, _OOSBase):
     ----------
     models_ : list
         Trained fold models.
-    general_model_ : estimator
-        Model trained on all data.
+    general_model_ : estimator or None
+        Global model trained on all data (None with ``new_rows="average"``).
     id_to_fold_ : dict
         Mapping from ID to fold index.
     cv_results_ : dict

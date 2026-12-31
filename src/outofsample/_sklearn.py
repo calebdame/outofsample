@@ -18,8 +18,8 @@ def _has_method(attribute: str, method: str) -> Any:
     def check(wrapper: Any) -> bool:
         # The fitted model decides once there is one: availability may depend
         # on the fit (e.g. a search over estimators of different kinds)
-        fitted = {"estimator": "general_model_", "final_estimator": "final_estimator_"}[attribute]
-        inner = getattr(wrapper, fitted, None)
+        fitted = {"estimator": "models_", "final_estimator": "meta_models_"}[attribute]
+        inner = next(reversed(vars(wrapper).get(fitted, [None])), None)
         if inner is None:
             inner = getattr(wrapper, attribute, None)
         if inner is None and attribute == "final_estimator":

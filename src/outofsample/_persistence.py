@@ -547,6 +547,7 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
 
     meta: dict[str, Any] = {
         "scoring": model.scoring if names_only else None,
+        "new_rows": model.new_rows,
         "estimator_type": _get_estimator_type(model),
         "id_col": model.id_col,
         "cv": int(model.cv) if isinstance(model.cv, numbers.Integral) else None,
@@ -611,7 +612,8 @@ def _save_base(model: Any, save_dir: Path, store: _Store) -> None:
         store.dump(m, save_dir, f"fold_{i}")
 
     # General model
-    store.dump(model.general_model_, save_dir, "general_model")
+    if model.general_model_ is not None:
+        store.dump(model.general_model_, save_dir, "general_model")
 
 
 def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
@@ -632,12 +634,15 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     if store.exists(base, "random_state"):
         random_state = store.load(base, "random_state")
 
-    # Load general model to get the base estimator
-    general_model = store.load(base, "general_model")
+    # A fitted model gives the base estimator
+    general_model = None
+    if store.exists(base, "general_model"):
+        general_model = store.load(base, "general_model")
+    base_estimator = clone(store.load(base, "fold_0") if general_model is None else general_model)
 
     if est_type == "transformer":
         obj: Any = OOSTransformer(
-            estimator=clone(general_model),
+            estimator=base_estimator,
             id_col=meta.get("id_col", "id"),
             cv=cv_param,
             random_state=random_state,
@@ -647,7 +652,7 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
     else:
         cls = OOSClassifier if est_type == "classifier" else OOSRegressor
         obj = cls(
-            estimator=clone(general_model),
+            estimator=base_estimator,
             id_col=meta.get("id_col", "id"),
             cv=cv_param,
             random_state=random_state,
@@ -662,6 +667,7 @@ def _load_base(base: Path, meta: dict[str, Any], store: _Store) -> Any:
 
     # Restore fitted state
     obj.general_model_ = general_model
+    obj.new_rows = meta.get("new_rows", "global")
     obj.n_features_in_ = meta["n_features_in"]
 
     if "feature_names_in" in meta:
@@ -897,6 +903,7 @@ _PIPELINE_PARAMS = (
     "scoring",
     "strict",
     "n_jobs",
+    "new_rows",
 )
 
 

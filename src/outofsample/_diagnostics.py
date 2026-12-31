@@ -273,4 +273,5 @@ def routing_report(model: Any, X: Any, *, ids: Any | None = None) -> dict[str, A
     # Bagging has row numbers of the out-of-bag matrix, not folds
     bagging = n_folds is None
     folds = np.minimum(owner._bag_rows(rows), 0) if bagging else route_rows(owner, rows)
-    return routing_stats(folds, n_folds)
+    setting: Any = getattr(model, "new_rows", None) or getattr(owner, "new_rows", "global")
+    return routing_stats(folds, n_folds, setting)

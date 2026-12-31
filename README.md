@@ -203,7 +203,7 @@ model.conditional_coverage(X, y, by="feat1")  # per-bin coverage diagnostics
 
 ### How far the coverage holds
 
-The interval of a new row is centered on the general model, and its width comes from the errors of the fold models. That is fair when a model trained on all rows errs about as much as one trained on `(K-1)/K` of them, which is the normal case. It fails when the number of rows is close to the number of features of a model without regularization: a linear regression with 100 rows and 100 features covers 66% of new rows at a target of 90%. More rows, regularization or more folds solve it.
+The interval of a new row is centered on the general model, and its width comes from the errors of the fold models. That is fair when a model trained on all rows errs about as much as one trained on `(K-1)/K` of them, which is the normal case. It fails when the number of rows is close to the number of features of a model without regularization: a linear regression with 100 rows and 100 features covers 66% of new rows at a target of 90%. More rows, regularization or `new_rows="average"` solve it (96% in this example).
 
 - `interval_method="cv_plus"` covers at least `1 - 2 * alpha` of new rows for any model and any number of rows (up to a small term that shrinks with the number of rows; Barber et al., 2021), and about `1 - alpha` in practice. It is slower, because each fold model predicts each new row.
 - Every method needs new rows that come from the same population as the training rows. No method covers drift.
@@ -256,6 +256,35 @@ model.coverage(X, y, alpha=0.05)          # any alpha at predict time, no refit
 | `allow_empty` | `False` (default) replaces an empty set with the most probable label |
 
 Both wrappers follow the package's routing: training IDs use the fold models that held them out and a conformal quantile from the other folds' scores; unseen IDs use the general models and the quantile of all scores. Both work as the final step of `OOSPipeline` and with `save_model` / `load_model`.
+
+## New rows: one model or the average
+
+By default a general model, trained on all rows, scores new rows. `new_rows="average"` uses the mean of the fold models instead and trains no general model:
+
+```python
+model = OOSClassifier(estimator, id_col="id", cv=5, new_rows="average")
+model.fit(X, y)
+model.predict_proba(X_new)               # mean of the five fold models
+
+model.set_params(new_rows="average")     # also possible after a fit with "global"
+```
+
+Which one is better depends on the estimator. This is the average compared with the general model on new rows, for 8 classification and 5 regression datasets from OpenML and scikit-learn, 5 folds and 3 seeds:
+
+| Estimator | ROC AUC | Log loss | R² | Better AUC / R² on |
+|---|---|---|---|---|
+| Gradient boosting | +0.003 | -0.013 | +0.006 | 6 of 8 / 5 of 5 datasets |
+| Random forest | +0.002 | -0.007 | 0.000 | 5 of 8 / 2 of 5 |
+| Linear model | +0.001 | -0.001 | -0.012 | 8 of 8 / 2 of 5 |
+| Neural network | -0.001 | +0.001 | -0.013 | 2 of 8 / 0 of 5 |
+| Single tree | +0.055 | -0.70 | +0.136 | 8 of 8 / 5 of 5 |
+
+(A higher AUC and R² and a lower log loss are better.) The average helps models that vary with their training rows. It hurts a little where 20% more rows matter more. After calibration, the average is slightly less calibrated (expected calibration error up to 0.006 higher for boosting and forests, 0.03 for a tree). `fit` takes 7 to 17% less time, and scoring new rows takes 3 to 5 times as long.
+
+- Calibrated wrappers calibrate the score of each fold model before they average.
+- Conformal intervals keep their width and are centered on the average. The coverage changed by at most 0.01 in this comparison, and rose by 0.04 for single trees. With `interval_method="cv_plus"`, `new_rows="average"` saves the general model, and the bound of `cv_plus` holds.
+- `OOSPipeline` and `OOSSearch` take `new_rows` too; without it they keep the setting of the wrapper inside.
+- `coef_` and `feature_importances_` need a general model. So do `OOSTransformer`, and the fit of `OOSSearch`, because the final parameters come from a search over all rows. `TimeFolds` refuses the average: its older fold models know only old data.
 
 ## Stacking
 
@@ -529,6 +558,7 @@ Read the table as a list of rows to check, not as a list of errors. A row is sus
 | `scoring` | str, list, dict, None | `None` | Metric names, or a dict of names / functions `f(y_true, y_pred)` |
 | `strict` | bool | `True` | Raise instead of warn when predictions would silently be in-sample (leaky/partial CV splitter, prediction IDs of a different type than training IDs) or a metric name is unknown |
 | `n_jobs` | int or None | `None` | Number of models fitted at the same time, in threads (`-1`: all cores) |
+| `new_rows` | str | `"global"` | What scores rows with unseen IDs: `"global"` (a model trained on all rows) or `"average"` (mean of the fold models) |
 
 **Strict mode.** Every wrapper refuses, by default, situations that would quietly break the out-of-sample guarantee: a custom splitter that never holds some rows out (e.g. `TimeSeriesSplit`) or splits duplicate IDs or groups across folds, prediction IDs whose type cannot match the training IDs (e.g. `"1"` vs `1`), missing IDs, and float IDs too large to be exact. Pass `strict=False` to downgrade these to warnings.
 

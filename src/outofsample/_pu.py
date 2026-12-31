@@ -42,6 +42,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
+from ._new_rows import check_new_rows
 from ._prediction import routing_stats
 from ._prior import C_ESTIMATORS, estimate_c, top_region
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
@@ -211,6 +212,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         refined (pseudo-labeled) positive set, not the original SCAR labels —
         flipping confident rows into the positives weakens the strict SCAR
         interpretation of ``c_`` while typically improving the classifier.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained. ``method="bagging"``
+            always takes the mean of all bags.
 
     Attributes:
         c_: Estimated labeling propensity P(s=1|y=1).
@@ -284,6 +289,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         tol: float = 1e-4,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         self.estimator = estimator
         self.method = method
@@ -310,6 +316,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         self.tol = tol
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "c_")
@@ -597,6 +604,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     # ------------------------------------------------------------------
 
     def _validate_params(self) -> None:
+        check_new_rows(self)
         if self.method not in _METHODS:
             raise ValueError(f"method must be one of {_METHODS}, got {self.method!r}")
         if self.c_estimator not in (*C_ESTIMATORS, "auto"):
@@ -887,6 +895,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         with warnings.catch_warnings():
             # Duplicated IDs are the point: they force group-consistent folds
@@ -908,6 +917,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 group_col=self.group_col,
                 strict=self.strict,
                 n_jobs=self.n_jobs,
+                new_rows=self.new_rows,
             )
         else:
             inner = OOSCalibratedClassifier(
@@ -920,6 +930,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 group_col=self.group_col,
                 strict=self.strict,
                 n_jobs=self.n_jobs,
+                new_rows=self.new_rows,
             )
         inner.fit(X, labels, ids=ids)
         # predict_proba on training rows routes through the held-out fold
@@ -1091,6 +1102,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
     def _score(self, X: Any, ids: Any | None) -> dict[str, Any]:
         """Score arbitrary rows with the fitted backend (fold/bag routed)."""
+        if self.method != "bagging":
+            self.pu_estimator_.new_rows = self.new_rows
         if self.method == "elkan-noto":
             scores = self.pu_estimator_.predict_proba(X, ids=ids)[:, 1]
             return {"scores": scores, "ci": None}

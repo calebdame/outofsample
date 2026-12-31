@@ -30,6 +30,7 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.utils.validation import check_is_fitted
 
+from ._new_rows import averages
 from ._parallel import run_tasks
 from ._routing import id_keys
 from ._rows import predict_rows
@@ -302,6 +303,12 @@ def _refresh(
             "under strict=False, cannot be refreshed). Call fit instead."
         )
 
+    average = averages(est)
+    if average and strategy == "append":
+        raise ValueError(
+            "strategy='append' turns the general model into the model of the new fold, but "
+            "new_rows='average' has none. Use strategy='assign'."
+        )
     rows = predict_rows(est, X, ids)
     X_features, id_array, groups = rows
     if est.group_col is not None and groups is None:
@@ -360,7 +367,7 @@ def _refresh(
         "n_new_ids": n_new_ids,
         "new_fold": n_models if new_fold else None,
         "refit_folds": refit,
-        "general_refit": general_refit,
+        "general_refit": general_refit and not average,
     }
     if not general_refit:
         return  # nothing changed
@@ -391,10 +398,14 @@ def _refresh(
             model.fit(X_train, target, **params)
         return model
 
-    est.general_model_, *models = run_tasks(
-        [partial(fit_model, None), *(partial(fit_model, desired[k]) for k in refit)],
-        getattr(est, "n_jobs", None),
-    )
+    tasks = [partial(fit_model, desired[k]) for k in refit]
+    if average:
+        est.general_model_ = None  # would be outdated
+    else:
+        tasks.append(partial(fit_model, None))
+    models = run_tasks(tasks, getattr(est, "n_jobs", None))
+    if not average:
+        est.general_model_ = models.pop()
     for k, model in zip(refit, models, strict=True):
         est.models_[k] = model
         est._train_digests_[k] = desired_digest[k]

@@ -33,6 +33,7 @@ The sections below have the details.
 - Metric names `average_precision`, `neg_brier_score` and `neg_root_mean_squared_error`
 - `conditional_coverage(by=...)` accepts a column of `X` that is not a feature of the model, or an array with one value per row
 - `suspicious_rows(model, X, y)` ranks rows by how strongly their label disagrees with the model that never saw them: likely label errors (confident learning, with a flag, a suggested label and a p-value per row) and outlying regression targets (out-of-sample residual scaled by the local difficulty). Works with every fitted classifier wrapper that has `predict_proba` and every regressor wrapper. The defaults are measured on public data with corrupted labels; see `docs/suspicious-rows.md`, also for the cases where it does not work
+- `new_rows="average"` in every wrapper with predictions, `OOSPipeline` and `OOSSearch`: new rows get the mean of the fold models, and no general model is trained. The default stays `"global"`. `predict_oos` uses it and saves one fit. The README compares both on 13 public datasets. `routing_report` and `last_routing_` have the new entry `new_rows`
 
 ### Fixed
 

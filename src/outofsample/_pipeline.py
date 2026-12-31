@@ -80,6 +80,9 @@ class OOSPipeline(ExplainsRemovedParameters, DelegatingWrapper, _BaseComposition
         strict: See ``OOSClassifier``.
         n_jobs: Number of folds fitted at the same time, in threads. None keeps
             the setting of the final step.
+        new_rows: ``"global"`` (one general model, the default of every wrapper)
+            or ``"average"`` (mean of the fold models) for unseen IDs. None keeps
+            the setting of the inner wrapper.
 
     Attributes:
         final_estimator_: The fitted OOS wrapper. Its fold models are
@@ -116,6 +119,7 @@ class OOSPipeline(ExplainsRemovedParameters, DelegatingWrapper, _BaseComposition
         scoring: str | list[str] | dict[str, Any] | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str | None = None,
     ) -> None:
         self.steps = steps
         self.id_col = id_col
@@ -126,6 +130,7 @@ class OOSPipeline(ExplainsRemovedParameters, DelegatingWrapper, _BaseComposition
         self.scoring = scoring
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     # ------------------------------------------------------------------
     # scikit-learn API

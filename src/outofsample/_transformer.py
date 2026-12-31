@@ -144,6 +144,11 @@ class OOSTransformer(TransformerMixin, MetaEstimatorMixin, _OOSBase):
         """
         fit_params = merge_sample_weight(fit_params, sample_weight)
         reset_fitted_state(self)
+        if self.new_rows != "global":
+            raise ValueError(
+                "OOSTransformer supports new_rows='global' only: the outputs of different fold "
+                "transformers cannot be averaged. Use OOSPipeline(..., new_rows='average')."
+            )
         rows = fit_rows(self, X, ids)
         X_features, id_array, groups = rows
 

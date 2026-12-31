@@ -34,6 +34,7 @@ from sklearn.linear_model import LogisticRegression, RidgeCV
 from sklearn.utils.validation import check_is_fitted
 
 from ._metrics import compute_fold_metrics, resolve_scoring
+from ._new_rows import AverageModel, averages, check_new_rows
 from ._parallel import run_tasks
 from ._prediction import align_proba, assemble, dispatch_predict, drop_unscored, routing_stats
 from ._refresh import group_fold_map
@@ -71,6 +72,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         scoring: str | list[str] | dict[str, Any] | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         self.estimators = estimators
         self.final_estimator = final_estimator
@@ -85,6 +87,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         self.scoring = scoring
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     _is_clf = False
 
@@ -162,6 +165,7 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
 
         reset_fitted_state(self)
         self._check_params()
+        check_new_rows(self)
         rows = fit_rows(self, X, ids)
         X_features, id_array, groups = rows
         y_arr = validate_target(y, single_output_for=type(self).__name__)
@@ -273,13 +277,12 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         for name, est in self.estimators or []:
             method = self._resolve_method(est)
             self.stack_methods_.append(method)
-            general, *folds = run_tasks(
-                [
-                    partial(fit_base, est, general_rows),
-                    *(partial(fit_and_score, est, method, k) for k in range(n_folds)),
-                ],
-                self.n_jobs,
-            )
+            tasks: list[Any] = [partial(fit_and_score, est, method, k) for k in range(n_folds)]
+            if self.new_rows == "global":
+                tasks.insert(0, partial(fit_base, est, general_rows))
+            fitted = run_tasks(tasks, self.n_jobs)
+            folds = fitted[-n_folds:]
+            general = fitted[0] if self.new_rows == "global" else None
             fold_models = [model for model, _out in folds]
             z = np.full((n_samples, folds[0][1].shape[1]), np.nan)
             for held_out, (_model, out) in zip(fold_rows, folds, strict=True):
@@ -305,9 +308,10 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
             model.fit(self._meta_input(Z_train, X_features.iloc[rows]), y_arr[rows])
             return model
 
-        self.final_estimator_, *self.meta_models_ = run_tasks(
-            [partial(fit_meta, k) for k in (None, *range(n_folds))], self.n_jobs
-        )
+        which = [None, *range(n_folds)] if self.new_rows == "global" else [*range(n_folds)]
+        fitted_meta = run_tasks([partial(fit_meta, k) for k in which], self.n_jobs)
+        self.meta_models_ = fitted_meta[-n_folds:]
+        self.final_estimator_: Any = fitted_meta[0] if self.new_rows == "global" else None
 
         # Out-of-sample stacked predictions (fold-k rows through fold-k path)
         self._store_oos_predictions(Z_outer, X_features, y_arr, id_array, fold_rows)
@@ -490,9 +494,22 @@ class _OOSStackingBase(WrapperTagsMixin, MetaEstimatorMixin, BaseEstimator):
         check_is_fitted(self)
         rows = predict_rows(self, X, ids)
         folds = route_rows(self, rows)
-        self.last_routing_ = routing_stats(folds, len(self.meta_models_))
+        self.last_routing_ = routing_stats(folds, len(self.meta_models_), self.new_rows)
         paths = [_Path(self, k, method) for k in range(len(self.meta_models_))]
-        return dispatch_predict(paths, _Path(self, -1, method), rows.features, folds, "run")
+        if not averages(self):
+            return dispatch_predict(paths, _Path(self, -1, method), rows.features, folds, "run")
+        if method != "predict" or not self._is_clf:
+            return dispatch_predict(paths, AverageModel(paths), rows.features, folds, "run")
+        # Labels cannot be averaged: new rows follow from the mean probabilities
+        voters = [_MetaPredictor(self, k) for k in range(len(paths))]
+        return dispatch_predict(
+            voters, AverageModel(voters, self.classes_), rows.features, folds, "predict"
+        )
+
+    @property
+    def general_model_(self) -> Any:
+        """The general meta-model; None with ``new_rows="average"``."""
+        return self.final_estimator_
 
     def transform(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Return the meta-features each row is scored with (routed like ``predict``).
@@ -591,6 +608,19 @@ class _Path:
         return out
 
 
+class _MetaPredictor:
+    """One fold path as a classifier."""
+
+    def __init__(self, stack: _OOSStackingBase, fold: int) -> None:
+        self._stack, self._fold = stack, fold
+        self.classes_ = stack.classes_
+        if hasattr(stack.meta_models_[fold], "predict_proba"):
+            self.predict_proba = _Path(stack, fold, "predict_proba").run
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return _Path(self._stack, self._fold, "predict").run(X)
+
+
 class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
     """Out-of-sample stacking classifier with nested cross-fitting.
 
@@ -611,6 +641,9 @@ class OOSStackingClassifier(ClassifierMixin, _OOSStackingBase):
         random_state: Seed for the fold splitter.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         stratified: Stratify folds by class.
         group_col: Column for group-aware fold splitting.
         stack_method: ``"auto"`` (``predict_proba``, else
@@ -692,6 +725,9 @@ class OOSStackingRegressor(RegressorMixin, _OOSStackingBase):
         random_state: Seed for the fold splitter.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         stratified: Ignored for regressors; accepted for API consistency.
         group_col: Column for group-aware fold splitting.
         stack_method: ``"auto"`` (``predict``) or a method name.

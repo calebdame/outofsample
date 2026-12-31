@@ -29,6 +29,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.utils.validation import check_is_fitted
 
 from ._estimators import OOSClassifier
+from ._new_rows import check_new_rows
 from ._prediction import drop_unscored, pick_labels
 from ._removed import ExplainsRemovedParameters, refuse_hybrid
 from ._routing import (
@@ -69,6 +70,9 @@ class OOSCalibratedClassifier(
         verbose: Verbosity level.
         n_jobs: Number of folds fitted at the same time, in threads (-1: all
             cores). None fits them one after the other.
+        new_rows: Which model scores rows with unseen IDs. ``"global"`` (default)
+            is one general model trained on all rows. ``"average"`` is the mean
+            of the fold models; no general model is trained.
         scoring: Metrics to compute on OOS folds.
         calibration_method: Calibration algorithm. One of:
             - ``"beta"`` — Beta calibration: logistic regression without
@@ -141,6 +145,7 @@ class OOSCalibratedClassifier(
         group_col: str | None = None,
         strict: bool = True,
         n_jobs: int | None = None,
+        new_rows: str = "global",
     ) -> None:
         """Initialize the calibrated OOS classifier.
 
@@ -176,6 +181,7 @@ class OOSCalibratedClassifier(
         self.group_col = group_col
         self.strict = strict
         self.n_jobs = n_jobs
+        self.new_rows = new_rows
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "oos_classifier_") and self.oos_classifier_.__sklearn_is_fitted__()
@@ -254,6 +260,7 @@ class OOSCalibratedClassifier(
             group_col=self.group_col,
             strict=self.strict,
             n_jobs=self.n_jobs,
+            new_rows=self.new_rows,
         )
         self.oos_classifier_.fit(X, y_arr, ids=ids, **fit_params)
 
@@ -369,6 +376,7 @@ class OOSCalibratedClassifier(
                 f"Unknown calibration_method {self.calibration_method!r}. "
                 f"Supported: {', '.join(map(repr, _METHODS))}."
             )
+        check_new_rows(self)
         cal_cv = self.calibration_cv
         is_int = isinstance(cal_cv, int) and not isinstance(cal_cv, bool)
         refuse_hybrid("calibration_cv", cal_cv)
@@ -525,10 +533,19 @@ class OOSCalibratedClassifier(
             Calibrated probability estimates of shape ``(n_samples, n_classes)``.
         """
         check_is_fitted(self)
-        raw_probs = self.oos_classifier_.predict_proba(X, ids=ids)
+        is_binary = len(self.classes_) == 2
+        inner = self.oos_classifier_
+        inner.new_rows = self.new_rows
+        # The calibrators know the scores of single fold models, so each one is
+        # calibrated before new rows are averaged
+        raw_probs = inner._dispatch(
+            X,
+            ids,
+            "predict_proba",
+            adjust=lambda probs: self._apply_calibrator(self.general_calibrator_, probs, is_binary),
+        )
 
         rows = predict_rows(self.oos_classifier_, X, ids, check=False)
-        is_binary = len(self.classes_) == 2
 
         if self._calibration_mode_ == "cross":
             calibrated = self._predict_cross(raw_probs, rows, is_binary)
@@ -537,6 +554,9 @@ class OOSCalibratedClassifier(
         else:
             raise ValueError(f"Unknown calibration mode: {self._calibration_mode_!r}")
 
+        if self.new_rows == "average":  # calibrated already
+            new = route_rows(inner, rows) == -1
+            calibrated[new] = raw_probs[new]
         return calibrated
 
     def _predict_cross(self, raw_probs: np.ndarray, rows: Rows, is_binary: bool) -> np.ndarray:
@@ -651,6 +671,11 @@ class OOSCalibratedClassifier(
                 f"got {self.calibration_cv!r}"
             )
 
+        if self.new_rows == "average":
+            raise ValueError(
+                "predict_proba_interval is not available with new_rows='average': Venn-ABERS "
+                "intervals of single fold models do not add up to one for their average."
+            )
         raw_probs = self.oos_classifier_.predict_proba(X, ids=ids)[:, 1]
         fold_indices = self.oos_classifier_._route(X, ids)
         lower = np.empty(len(raw_probs))

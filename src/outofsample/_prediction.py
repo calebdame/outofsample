@@ -78,7 +78,9 @@ def align_output(out: Any, method: str, model: Any, classes: Any) -> Any:
     return aligned
 
 
-def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, Any]:
+def routing_stats(
+    fold_indices: np.ndarray, n_folds: int | None, new_rows: str = "global"
+) -> dict[str, Any]:
     """Summarize where a batch of rows is routed.
 
     Args:
@@ -87,10 +89,12 @@ def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, An
             without a score (the first block of ``TimeFolds``).
         n_folds: Number of fold models, or None when the backend has no
             per-fold routing (bagging); ``fold_counts`` is then empty.
+        new_rows: What scores the general rows: ``"global"`` or ``"average"``.
 
     Returns:
         Dict with ``n_rows``, ``n_seen`` (rows routed to a held-out model),
-        ``n_general`` (rows routed to the general model), ``n_unscored``, ``share_general``
+        ``n_general`` (rows routed to the general model), ``n_unscored``,
+        ``new_rows`` (which kind of model scored the general rows), ``share_general``
         (``n_general / n_rows``) and ``fold_counts`` (``{fold: n_rows}``
         for every fold, including empty ones).
     """
@@ -107,6 +111,7 @@ def routing_stats(fold_indices: np.ndarray, n_folds: int | None) -> dict[str, An
         "n_seen": n_rows - n_general - n_unscored,
         "n_general": n_general,
         "n_unscored": n_unscored,
+        "new_rows": new_rows,
         "share_general": n_general / n_rows if n_rows else 0.0,
         "fold_counts": fold_counts,
     }
