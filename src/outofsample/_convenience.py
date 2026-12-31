@@ -264,11 +264,11 @@ class OOSPipeline:
             raise ValueError(f"nested must be 'auto', True or False, got {self.nested!r}")
 
         # Pre-compute fold assignments once so all steps use identical splits
-        X_features, id_array, groups = fit_rows(self, X, ids)
+        # IDs and groups are taken from X once: every step gets explicit IDs and
+        # a frame without the ID column, whose position means nothing later on
+        rows = fit_rows(self, X, ids)
+        X_features, id_array, groups = rows
         y_arr = validate_target(y)
-        if self.id_col is None:
-            # The frames passed on to later steps do not have the index of X
-            ids = id_array
 
         # Use a temporary _OOSBase to resolve the splitter
         _final_name, final_est = self.steps[-1]
@@ -294,7 +294,7 @@ class OOSPipeline:
         self.transformers_ = []
         self.nested_from_ = nested_from
         self.fold_chains_: list[list[Any]] = []
-        X_current = X
+        current = X_features
         # Pure (ID/group-free) OOS output of every transformer step
         step_outputs: list[np.ndarray] = []
 
@@ -308,23 +308,10 @@ class OOSPipeline:
                 group_col=self.group_col,
                 strict=self.strict,
             )
-            X_transformed = oos_t.fit_transform(X_current, y_arr, ids=ids)
+            step_input = with_group_column(self, current, rows)
+            X_transformed = oos_t.fit_transform(step_input, y_arr, ids=id_array)
             step_outputs.append(X_transformed)
-
-            # Rebuild DataFrame with ID/group columns for next step
-            if isinstance(X_current, pd.DataFrame):
-                X_next = pd.DataFrame(
-                    X_transformed,
-                    columns=[f"{name}_{i}" for i in range(X_transformed.shape[1])],
-                )
-                if self.id_col is not None and self.id_col in X_current.columns:
-                    X_next[self.id_col] = X_current[self.id_col].array
-                if self.group_col is not None and self.group_col in X_current.columns:
-                    X_next[self.group_col] = X_current[self.group_col].array
-                X_current = X_next
-            else:
-                X_current = X_transformed
-
+            current = self._stage_frame(X_transformed, len(step_outputs))
             self.transformers_.append((name, oos_t))
 
         fold_features = None
@@ -368,12 +355,13 @@ class OOSPipeline:
                 group_col=self.group_col,
                 strict=self.strict,
             )
+        final_input = with_group_column(self, current, rows)
         if fold_features is not None:
             self.final_estimator_._fit_impl(
-                X_current, y_arr, ids=ids, _fold_features=fold_features, **fit_params
+                final_input, y_arr, ids=id_array, _fold_features=fold_features, **fit_params
             )
         else:
-            self.final_estimator_.fit(X_current, y_arr, ids=ids, **fit_params)
+            self.final_estimator_.fit(final_input, y_arr, ids=id_array, **fit_params)
 
         return self
 
@@ -495,17 +483,26 @@ class OOSPipeline:
 
     def _final_input(self, X: Any, ids: Any | None) -> tuple[Any, Any]:
         """Features and IDs to pass to the final estimator for prediction."""
+        old_model = not hasattr(self, "_id_source_")
+        if old_model and isinstance(self.id_col, int) and self.transformers_:
+            raise ValueError(
+                "This pipeline was fitted with an integer id_col by outofsample 1.1.0 or "
+                "earlier, which used a feature as the ID after the first step. Fit it again."
+            )
         rows = predict_rows(self, X, ids)
         id_array = rows.ids
         if not getattr(self, "fold_chains_", None):
-            if self.id_col is None:
-                ids = id_array
-            return self._transform_steps(X, ids=ids), ids
+            current = rows.features
+            for stage, (_name, oos_t) in enumerate(self.transformers_, start=1):
+                frame = with_group_column(self, _as_fitted_frame(current, oos_t), rows)
+                current = self._stage_frame(oos_t.transform(frame, ids=id_array), stage)
+            frame = _as_fitted_frame(current, self.final_estimator_)
+            return with_group_column(self, frame, rows), id_array
         from ._prediction import dispatch_predict
 
         nested_from = self.nested_from_
         assert nested_from is not None  # set whenever fold_chains_ is non-empty
-        current: pd.DataFrame = rows.features
+        current = rows.features
         # Regular (non-nested) prefix steps, routed by ID as usual
         for stage in range(nested_from):
             _name, oos_t = self.transformers_[stage]
@@ -534,12 +531,7 @@ class OOSPipeline:
         final_features = np.empty((len(id_array), width))
         for fold, values in pieces.items():
             final_features[fold_of == fold] = values
-        final = self.final_estimator_
-        names = getattr(final, "feature_names_in_", None)
-        if names is not None and all(isinstance(c, str) for c in names):
-            frame = pd.DataFrame(final_features, columns=[str(c) for c in names])
-        else:
-            frame = pd.DataFrame(final_features)
+        frame = _as_fitted_frame(pd.DataFrame(final_features), self.final_estimator_)
         # The final estimator routes new rows of known groups by their group
         return with_group_column(self, frame, rows), id_array
 
@@ -630,33 +622,6 @@ class OOSPipeline:
         X_current, ids_current = self._final_input(X, ids)
         return self.final_estimator_.set_size(X_current, ids=ids_current, **kwargs)
 
-    def _transform_steps(self, X: Any, *, ids: Any | None = None) -> Any:
-        """Run X through all transformer steps of the regular chain.
-
-        Args:
-            X: Input data.
-            ids: Explicit ID array.
-
-        Returns:
-            Transformed features with ID/group columns preserved.
-        """
-        X_current = X
-        for name, oos_t in self.transformers_:
-            X_transformed = oos_t.transform(X_current, ids=ids)
-            if isinstance(X_current, pd.DataFrame):
-                X_next = pd.DataFrame(
-                    X_transformed,
-                    columns=[f"{name}_{i}" for i in range(X_transformed.shape[1])],
-                )
-                if self.id_col is not None and self.id_col in X_current.columns:
-                    X_next[self.id_col] = X_current[self.id_col].array
-                if self.group_col is not None and self.group_col in X_current.columns:
-                    X_next[self.group_col] = X_current[self.group_col].array
-                X_current = X_next
-            else:
-                X_current = X_transformed
-        return X_current
-
     def _check_supervised_steps(self, target_steps: list[int], why: str) -> None:
         """Refuse target-dependent transformer steps that are not nested.
 
@@ -728,9 +693,9 @@ def _dense(out: Any) -> np.ndarray:
     return out.reshape(-1, 1) if out.ndim == 1 else out
 
 
-def _as_fitted_frame(frame: pd.DataFrame, oos_t: Any) -> pd.DataFrame:
-    """Label a pure feature frame the way an OOSTransformer's models were fitted."""
-    names = getattr(oos_t, "feature_names_in_", None)
+def _as_fitted_frame(frame: pd.DataFrame, step: Any) -> pd.DataFrame:
+    """Label a pure feature frame the way the models of a fitted step were trained."""
+    names = getattr(step, "feature_names_in_", None)
     if names is not None and len(names) == frame.shape[1]:
         return frame.set_axis([c if not isinstance(c, str) else str(c) for c in names], axis=1)
     return frame.set_axis(range(frame.shape[1]), axis=1)

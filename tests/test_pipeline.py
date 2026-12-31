@@ -1,9 +1,11 @@
 """Tests for OOSPipeline."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
 
 from outofsample import OOSPipeline
 
@@ -371,3 +373,42 @@ class TestSupervisedTransformerSteps:
                 return self
 
         assert _requires_target(_NeedsY())
+
+
+class TestPositionalIdColumn:
+    @staticmethod
+    def _data(as_frame, position):
+        rng = np.random.RandomState(0)
+        X = rng.randn(300, 3)
+        y = (X[:, 0] > 0).astype(int)
+        X = np.insert(X, position, rng.permutation(300), axis=1)
+        return (pd.DataFrame(X, columns=list("wxyz")) if as_frame else X), y
+
+    @pytest.mark.parametrize("nested", ["auto", True])
+    @pytest.mark.parametrize("position", [0, 2])
+    @pytest.mark.parametrize("as_frame", [True, False], ids=["frame", "array"])
+    def test_every_step_uses_the_id_column(self, as_frame, position, nested):
+        X, y = self._data(as_frame, position)
+        steps = [
+            ("a", StandardScaler()),
+            ("b", StandardScaler()),
+            ("tree", DecisionTreeClassifier(random_state=0)),
+        ]
+        pipe = OOSPipeline(steps, id_col=position, random_state=0, nested=nested).fit(X, y)
+        ids = np.asarray(X)[:, position]
+        for fitted in [t for _name, t in pipe.transformers_] + [pipe.final_estimator_]:
+            assert set(fitted.id_to_fold_) == set(ids)
+            assert fitted.n_features_in_ == 3
+        order = np.random.RandomState(1).permutation(300)
+        shuffled = X.iloc[order] if as_frame else X[order]
+        np.testing.assert_array_equal(pipe.predict(shuffled), pipe.predict(X)[order])
+        assert pipe.last_routing_["n_general"] == 0
+        assert (pipe.predict(X) == y).mean() > 0.95
+
+    def test_pipeline_saved_by_an_earlier_version_is_refused(self):
+        X, y = self._data(False, 0)
+        steps = [("a", StandardScaler()), ("tree", DecisionTreeClassifier())]
+        pipe = OOSPipeline(steps, id_col=0).fit(X, y)
+        del pipe._id_source_
+        with pytest.raises(ValueError, match="Fit it again"):
+            pipe.predict(X)
