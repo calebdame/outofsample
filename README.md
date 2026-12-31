@@ -242,22 +242,22 @@ from outofsample import OOSPUClassifier
 
 model = OOSPUClassifier(
     RandomForestClassifier(), id_col="id", cv=5,
-    method="elkan-noto",      # or "bagging"
-    c_estimator="auto",       # propensity estimator picked by masked validation
+    method="elkan-noto",      # or "weighted", "bagging"
 )
 model.fit(X, s)
 
 model.predict_proba(X)        # corrected P(y=1|x)
-model.c_, model.c_ci_         # labeling propensity + bootstrap CI (asymmetric)
-model.prior_, model.prior_ci_ # class prior + CI
+model.c_, model.c_ci_         # labeling propensity P(s=1|y=1) + interval
+model.prior_, model.prior_ci_ # class prior P(y=1) + interval: an upper bound, see below
 model.predict_uncertainty(X)  # per-sample [lower, upper] bands
 ```
 
 | Parameter | Description |
 |---|---|
 | `method` | `"elkan-noto"` (OOS + calibrated scores → propensity correction), `"weighted"` (two-stage retrain on weighted duplicates — best ranking), or `"bagging"` (Mordelet–Vert ensemble with out-of-bag percentile uncertainty) |
-| `c_estimator` | `"e1"` (mean), `"e3"` (max), `"quantile"`, or `"auto"` (masked-holdout selection) |
-| `prior` | Known class prior; overrides estimation via the SCAR identity |
+| `c_estimator` | `"top"` (default: labeled share of the purest top region of the out-of-sample ranking), the Elkan–Noto estimators `"e1"` (mean), `"e3"` (max), `"quantile"`, or `"auto"` (one of these three by masked-holdout selection) |
+| `prior` | Known class prior; overrides estimation via the SCAR identity. Pass it whenever you know it |
+| `calibration_method` | Calibration of `P(s=1|x)` before the correction (`"isotonic"` by default) |
 | `mask_frac` | Fraction of labeled positives hidden for internal validation |
 | `refine_rounds` | Iterative pseudo-labeling: flip the most confident unlabeled rows to positive, CI-gated, with masked-holdout stopping |
 
@@ -270,7 +270,29 @@ model.predict_set(X, alpha=0.1)      # {0}/{1}/{0,1} sets; P(1 in set | y=1) >= 
 model.predict_proba_interval(X)      # calibrated [p0, p1] bands, c-CI adjusted
 ```
 
-All CIs are percentile-based (asymmetric supported throughout). Internal validation metrics land in `pu_validation_`; refinement history in `refine_history_` and `flipped_ids_`.
+All intervals are asymmetric. Internal validation metrics land in `pu_validation_`; refinement history in `refine_history_` and `flipped_ids_`.
+
+### How far to trust `prior_` and `c_`
+
+With labels selected completely at random among the positives (SCAR), a share `c` of the positives is labeled and the class prior is `P(s=1) / c`. Among rows that are all positive the labeled share is `c`; among any other rows it is smaller. `c_estimator="top"` therefore takes the largest labeled share among the `k` best-scored rows (over all `k` from 30, one standard error taken off), using only the ranking of the out-of-sample scores of the base model. `pu_validation_["c_region"]` reports the rows it rests on.
+
+- **The estimate is right when some region of the feature space holds only positives**, so that the best-scored rows are all positive.
+- **Otherwise `prior_` is an upper bound.** When even the best-scored rows are a mix, `c_` is too small and `prior_` too large by the factor 1 / (share of positives among them). PU data cannot tell the two cases apart, so no estimator can do better; pass `prior=` if you know it. A `UserWarning` says so when the interval is wider than 0.3 or reaches 1 (few labeled positives, weak ranking).
+- **Labels not selected at random** break both. If the labeled positives are easier to recognize than the others, `c_` is too large and `prior_` too small.
+- **`prior_ci_`**: the upper end holds under SCAR alone, the lower end only with a pure positive region.
+
+Measured on 19 public datasets (3852 problems: prior 0.05 to 0.6, 5% to 50% of the positives labeled, 1000 to 20000 rows, random forest and LightGBM, 3 seeds), by how pure the best-scored 1% of the rows really were:
+
+| Positives among the best-scored 1% | Problems | Error of `prior_`, `"top"` | Error, `"e1"` (default of 1.1.0) | True prior inside `prior_ci_` (90%) | True prior below its upper end |
+|---|---|---|---|---|---|
+| 99% or more | 878 | 0.04 | 0.10 | 95% | 98% |
+| 95% to 99% | 653 | 0.05 | 0.16 | 90% | 97% |
+| 80% to 95% | 948 | 0.08 | 0.24 | 84% | 99% |
+| below 80% | 1373 | 0.22 | 0.46 | 56% | 100% |
+
+Errors are mean absolute errors of the prior; `"e1"` with isotonic calibration. Without the warning the error of `"top"` was 0.05, with it 0.20. With fewer than 30 labeled positives it was 0.26, from 300 on 0.07 or less. On synthetic data with labels that favor the easy positives, `prior_` was 0.10 too small and the true prior was above the interval in 64% of the runs.
+
+The Elkan–Noto mean (`"e1"`) is `c` times the average of `P(y=1|x)` over the positives, which is below `c` as soon as the classes overlap; its bootstrap interval covers only the sampling noise of the scores (it held the true prior in 4% of the problems).
 
 ## Group-Aware Splitting
 

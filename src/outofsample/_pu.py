@@ -5,25 +5,29 @@ are labeled (``s = 1``) and everything else is unlabeled (``s = 0``).
 Implements:
 
 - **Elkan-Noto (2008)**: fit an OOS classifier for ``P(s=1|x)``, estimate the
-  labeling propensity ``c = P(s=1|y=1)`` from out-of-sample scores of the
-  labeled positives, and correct ``P(y=1|x) = P(s=1|x) / c``. Assumes SCAR
-  (labels selected completely at random among positives). The OOS machinery
-  makes the required held-out scores free and leak-proof, and the calibration
-  module supplies the calibrated probabilities the correction relies on.
+  labeling propensity ``c = P(s=1|y=1)`` from the out-of-sample scores, and
+  correct ``P(y=1|x) = P(s=1|x) / c``. Assumes SCAR (labels selected
+  completely at random among positives). The OOS machinery makes the required
+  held-out scores free and leak-proof, and the calibration module supplies
+  the calibrated probabilities the correction relies on.
 - **Bagging PU (Mordelet & Vert 2014)**: an ensemble over bags built from a
   subsample of labeled positives plus a random draw of unlabeled rows treated
   as negatives. Each row is scored only by bags that did not train on it
   (out-of-bag), and the spread of its bag scores yields percentile —
   hence naturally asymmetric — uncertainty bands.
+- **Propensity and class prior** (``_prior``): ``c`` is the labeled share of
+  the purest top region of the out-of-sample ranking, the class prior is
+  ``P(s=1) / c``. Exact when some region of the feature space holds only
+  positives; otherwise the prior is an upper bound.
 - **Iterative refinement** (self-training / pseudo-labeling, in the spirit of
   two-step PU methods and confident learning): repeatedly flip the most
   confident unlabeled rows to positive, gated by the corrected OOS
   probability (or the CI *lower* bound for bagging), monitored on a masked
   holdout of labeled positives, stopping on diminishing returns.
 
-All confidence intervals are percentile-based (bootstrap for ``c``/``prior``,
-bag-score percentiles for per-sample bands) and therefore support asymmetric
-uncertainty without any symmetry assumption.
+The intervals of ``c`` and the prior are asymmetric (score intervals of a
+labeled share, or a percentile bootstrap for the Elkan-Noto estimators), and
+so are the per-sample bands (bag-score percentiles).
 """
 
 from __future__ import annotations
@@ -39,39 +43,23 @@ from sklearn.utils.validation import check_is_fitted
 from ._calibration import OOSCalibratedClassifier
 from ._estimators import OOSClassifier
 from ._prediction import routing_stats
+from ._prior import C_ESTIMATORS, estimate_c, top_region
 from ._routing import id_keys, migrate_fitted_state, route_ids, unit_codes
 from ._rows import Rows, fit_rows, look_up, predict_rows, with_group_column
+from ._sklearn import add_new_parameters
 from ._validation import (
     reset_fitted_state,
     string_feature_names,
 )
 
-_C_ESTIMATORS = ("e1", "e3", "quantile")
+# Candidates of c_estimator="auto": the Elkan-Noto estimators
+_AUTO_CANDIDATES = ("e1", "e3", "quantile")
 _METHODS = ("elkan-noto", "weighted", "bagging")
 _MAX_UNLABELED_BAG_FRAC = 0.8
-
-
-def _estimate_c(pos_scores: np.ndarray, method: str, quantile: float) -> float:
-    """Estimate the labeling propensity c = P(s=1|y=1) from positive scores.
-
-    Args:
-        pos_scores: OOS scores ``P(s=1|x)`` of the labeled positives.
-        method: ``"e1"`` (mean, Elkan-Noto estimator 1), ``"e3"`` (max,
-            estimator 3), or ``"quantile"``.
-        quantile: Quantile level for ``method="quantile"``.
-
-    Returns:
-        The estimated propensity, clipped to ``(0, 1]``.
-    """
-    if len(pos_scores) == 0:
-        raise ValueError("Cannot estimate c without labeled positives")
-    if method == "e1":
-        c = float(np.mean(pos_scores))
-    elif method == "e3":
-        c = float(np.max(pos_scores))
-    else:  # quantile
-        c = float(np.quantile(pos_scores, quantile))
-    return float(np.clip(c, 1e-6, 1.0))
+# A prior interval wider than this, or one that reaches 1 (every row may be
+# positive), triggers the "poorly determined" warning. On the study data the
+# mean absolute error of the prior is 0.05 without and 0.20 with the warning
+_WIDE_PRIOR_CI = 0.3
 
 
 def _drawn_rows(rows: np.ndarray, draw_position: np.ndarray) -> np.ndarray:
@@ -101,6 +89,23 @@ def _pu_metric(
     return recall**2 / pos_rate, recall
 
 
+def _sorted_nan_quantile(a: np.ndarray, q: float) -> np.ndarray:
+    """Quantile of every row of an array whose rows are sorted, NaNs last.
+
+    Same values as ``np.nanquantile(a, q, axis=1)`` (linear interpolation),
+    without its per-row Python loop. Every row needs one number at least.
+    """
+    count = a.shape[1] - np.isnan(a).sum(axis=1)
+    pos = q * (count - 1)
+    low = np.floor(pos).astype(np.intp)
+    high = np.minimum(low + 1, count - 1)
+    rows = np.arange(len(a))
+    x, y, t = a[rows, low], a[rows, high], pos - low
+    diff = y - x
+    # The two branches are the ones numpy uses, so the results are identical
+    return np.where(t >= 0.5, y - diff * (1 - t), x + diff * t)
+
+
 class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     """Positive-unlabeled classifier built on out-of-sample scores.
 
@@ -121,16 +126,32 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         verbose: Verbosity for the inner OOS classifier.
         group_col: Group column. All rows of a group share a fold, or for
             ``method="bagging"`` are in or out of a bag together.
-        c_estimator: Propensity estimator: ``"e1"`` (mean), ``"e3"`` (max),
-            ``"quantile"``, or ``"auto"`` (pick by masked-holdout validation;
-            requires ``mask_frac > 0``).
+        c_estimator: Estimator of the labeling propensity ``c``, which also
+            sets the class prior ``P(s=1) / c``:
+
+            - ``"top"`` (default) — the largest labeled share among the
+              best-scored rows, with one standard error taken off. Uses only
+              the ranking of the out-of-sample scores. Right when some region
+              of the feature space holds only positives; otherwise ``c_`` is
+              too small and ``prior_`` too large (see Note).
+            - ``"e1"`` — mean calibrated score of the labeled positives
+              (Elkan-Noto). Equals ``c`` times the average of ``P(y=1|x)``
+              over the positives, so it is too small whenever the classes
+              overlap: on public datasets the prior came out about twice too
+              large. ``"e3"`` (maximum) and ``"quantile"`` are less biased
+              and noisier.
+            - ``"auto"`` — ``"e1"``, ``"e3"`` or ``"quantile"``, picked by
+              masked-holdout validation (requires ``mask_frac > 0``).
         c_quantile: Quantile level for ``c_estimator="quantile"``.
         prior: Known class prior P(y=1). When given, ``c`` is derived as
-            ``mean(s) / prior`` (SCAR identity) instead of estimated.
+            ``mean(s) / prior`` (SCAR identity) instead of estimated. Pass it
+            whenever you know it: no estimator can replace it when no region
+            holds only positives.
         calibration_method: Calibration for the inner classifier
             (Elkan-Noto only). Any ``OOSCalibratedClassifier`` method, or
-            None for raw probabilities. The Elkan-Noto correction assumes
-            calibrated scores, so the default is ``"platt"``.
+            None for raw probabilities. The correction ``P(s=1|x) / c``
+            assumes calibrated scores; the default ``"isotonic"`` gave the
+            best corrected probabilities on public datasets.
         n_bags: Number of bags for ``method="bagging"``.
         bag_size: Unlabeled rows sampled per bag. Default: number of
             labeled positives. At most 80% of the unlabeled rows are used, so
@@ -141,9 +162,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         mask_frac: Fraction of labeled positives hidden (relabeled as
             unlabeled) for internal validation. Drives ``c_estimator="auto"``
             selection and the refinement stopping rule. 0 disables masking.
-        n_bootstrap: Bootstrap resamples for the ``c_``/``prior_`` CIs.
-        ci_alpha: Miscoverage for all CIs (0.1 = 90% percentile intervals,
-            asymmetric by construction).
+        n_bootstrap: Bootstrap resamples for the ``c_``/``prior_`` CIs of the
+            Elkan-Noto estimators and of a given ``prior``.
+        ci_alpha: Miscoverage for all CIs (0.1 = 90% intervals, asymmetric
+            by construction).
         refine_rounds: Maximum iterative-refinement rounds. 0 disables.
         flip_rate: Maximum fraction of currently-unlabeled rows flipped to
             positive per round.
@@ -158,6 +180,31 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             prediction IDs whose type differs from the training IDs raise a
             ``ValueError`` instead of a ``UserWarning`` (they would otherwise
             produce in-sample scores).
+        n_jobs: Number of folds fitted at the same time, in threads (-1: all
+            cores). None fits them one after the other. The bags of
+            ``method="bagging"`` are always fitted one after the other.
+
+    Note:
+        What ``prior_`` can and cannot tell. PU data alone do not determine
+        the class prior. With labels selected at random among the positives
+        they determine the largest prior that is possible, and that is what
+        ``prior_`` estimates. It equals the true prior when some region of
+        the feature space holds only positives (the best-scored rows are all
+        positive). When even the best-scored rows are a mix, ``prior_`` is
+        too large by the factor 1 / (share of positives among them), and no
+        estimator can do better without more information. The data cannot
+        show which case applies. A ``UserWarning`` is raised when the
+        interval is wide (more than 0.3) or reaches 1.
+
+        Measured on 19 public datasets with 5% to 50% of the positives
+        labeled (3852 problems, random forest and gradient boosting): mean
+        absolute error of ``prior_`` 0.04 to 0.05 where the best-scored 1% of
+        the rows were at least 95% positive, 0.08 for 80% to 95%, 0.22 below
+        80%; ``"e1"`` gave 0.10 to 0.16, 0.24 and 0.46.
+
+        If labeled positives are easier to recognize than the other
+        positives (labels not selected at random), ``c_`` is too large and
+        ``prior_`` too small.
 
     Note:
         With ``refine_rounds > 0``, the final ``c_`` is estimated against the
@@ -167,13 +214,26 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
     Attributes:
         c_: Estimated labeling propensity P(s=1|y=1).
-        c_ci_: Percentile bootstrap CI for ``c_`` (asymmetric).
+        c_ci_: Interval for ``c_`` (asymmetric). For ``"top"``: the lower end
+            holds whenever labels are selected at random; the upper end
+            assumes that the best-scored rows are all positive.
         prior_: Estimated (or provided) class prior P(y=1).
-        prior_ci_: Percentile bootstrap CI for ``prior_``.
+        prior_ci_: Interval for ``prior_``, ``P(s=1)`` divided by the ends of
+            ``c_ci_``. For ``"top"`` the upper end holds whenever labels are
+            selected at random (the true prior was below it in 99% of the
+            measured problems); the lower end assumes a region with only
+            positives (coverage of the whole interval 90% to 95% then, 56%
+            where the best-scored rows were less than 80% positive). For the
+            Elkan-Noto estimators it is a percentile bootstrap of the scores
+            and covers only their sampling noise, not the bias of the
+            estimator.
         c_estimator_: The resolved propensity estimator.
-        oos_scores_: Raw OOS scores P(s=1|x) in input row order.
+        oos_scores_: OOS scores P(s=1|x) in input row order.
         pu_validation_: Internal validation metrics (Lee-Liu criterion,
-            labeled/masked recall, per-candidate scores for ``auto``).
+            labeled/masked recall, per-candidate scores for ``auto``) and,
+            for ``"top"``, ``c_region``: the number of best-scored ``rows``
+            the estimate of ``c`` rests on and the ``labeled`` rows among
+            them.
         refine_history_: Per-round refinement records.
         flipped_ids_: IDs flipped from unlabeled to positive by refinement.
         pu_estimator_: The fitted inner model (OOS classifier for
@@ -187,6 +247,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         >>> model.fit(X, s)              # s: 1 = labeled positive, 0 = unlabeled
         >>> model.predict_proba(X)       # corrected P(y=1|x)
         >>> model.c_, model.c_ci_        # propensity with asymmetric CI
+        >>> model.prior_, model.prior_ci_  # class prior (an upper bound, see Note)
         >>> model.predict_uncertainty(X) # per-sample [lower, upper]
     """
 
@@ -205,10 +266,10 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         random_state: int | None = None,
         verbose: int = 0,
         group_col: str | None = None,
-        c_estimator: str = "e1",
+        c_estimator: str = "top",
         c_quantile: float = 0.9,
         prior: float | None = None,
-        calibration_method: str | None = "platt",
+        calibration_method: str | None = "isotonic",
         n_bags: int = 30,
         bag_size: int | None = None,
         pos_bag_frac: float = 0.8,
@@ -222,6 +283,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         patience: int = 2,
         tol: float = 1e-4,
         strict: bool = True,
+        n_jobs: int | None = None,
     ) -> None:
         self.estimator = estimator
         self.method = method
@@ -247,12 +309,14 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         self.patience = patience
         self.tol = tol
         self.strict = strict
+        self.n_jobs = n_jobs
 
     def __sklearn_is_fitted__(self) -> bool:
         return hasattr(self, "c_")
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        add_new_parameters(self)
         migrate_fitted_state(self)
 
     # ------------------------------------------------------------------
@@ -317,11 +381,11 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
             if self.c_estimator == "auto":
                 resolved_c_est, candidates = self._select_c_estimator(
-                    scores, masked_labels, mask_rows, s_arr
+                    fitres, masked_labels, mask_rows, s_arr
                 )
                 validation["c_candidates"] = candidates
 
-            c_masked = self._resolve_c(scores, masked_labels, s_arr, resolved_c_est)
+            c_masked = self._resolve_c(fitres, masked_labels, s_arr, resolved_c_est)
             corrected = self._corrected_scores(fitres, c_masked)
             _metric, masked_recall = _pu_metric(corrected, mask_rows, self.flip_threshold)
             validation["masked_recall"] = masked_recall
@@ -346,12 +410,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         scores = final["scores"]
 
         self.c_estimator_ = resolved_c_est
-        self.c_ = self._resolve_c(scores, labels, s_arr, resolved_c_est)
-        if self.prior is not None:
-            self.prior_ = float(self.prior)
-        else:
-            self.prior_ = float(np.clip(scores.mean() / self.c_, s_arr.mean(), 1.0))
-        self.c_ci_, self.prior_ci_ = self._bootstrap_cis(scores, labels, s_arr, resolved_c_est, rng)
+        self._set_c_and_prior(final, labels, s_arr, resolved_c_est, rng, validation)
 
         corrected = self._corrected_scores(final, self.c_)
         # Sorted corrected scores of the ORIGINAL labeled positives — the
@@ -466,7 +525,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         """Venn-ABERS probability intervals for P(y=1|x), c-CI adjusted.
 
         Combines the inner classifier's Venn-ABERS interval [p0, p1] with
-        the bootstrap CI of the propensity: ``[p0/c_hi, p1/c_lo]``, clipped
+        the interval of the propensity: ``[p0/c_hi, p1/c_lo]``, clipped
         to [0, 1]. Asymmetric by construction and always contains the point
         estimate from ``predict_proba``.
 
@@ -498,7 +557,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     def predict_uncertainty(self, X: Any, *, ids: Any | None = None) -> np.ndarray:
         """Per-sample percentile intervals for the corrected probability.
 
-        For Elkan-Noto, the interval propagates the bootstrap CI of ``c``:
+        For Elkan-Noto, the interval propagates the interval of ``c``:
         ``[g/c_hi, g/c_lo]``. For bagging, per-sample bag-score percentiles
         are combined with the ``c`` CI. Both are asymmetric around the point
         estimate by construction; the interval always contains it.
@@ -540,15 +599,15 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     def _validate_params(self) -> None:
         if self.method not in _METHODS:
             raise ValueError(f"method must be one of {_METHODS}, got {self.method!r}")
-        if self.c_estimator not in (*_C_ESTIMATORS, "auto"):
+        if self.c_estimator not in (*C_ESTIMATORS, "auto"):
             raise ValueError(
-                f"c_estimator must be one of {(*_C_ESTIMATORS, 'auto')}, got {self.c_estimator!r}"
+                f"c_estimator must be one of {(*C_ESTIMATORS, 'auto')}, got {self.c_estimator!r}"
             )
         if self.method == "weighted" and self.c_estimator == "auto":
             raise ValueError(
                 "c_estimator='auto' is not supported with method='weighted': the "
                 "selection metric is computed on stage-2 outputs, which do not "
-                "vary with the c candidate. Pick 'e1', 'e3', or 'quantile'."
+                "vary with the c candidate. Pick 'top', 'e1', 'e3', or 'quantile'."
             )
         if self.prior is not None and not 0 < self.prior <= 1:
             raise ValueError(f"prior must be in (0, 1], got {self.prior}")
@@ -557,7 +616,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
     def _resolve_c(
         self,
-        scores: np.ndarray,
+        fitres: dict[str, Any],
         labels: np.ndarray,
         s_orig: np.ndarray,
         c_est: str,
@@ -565,20 +624,80 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         """Propensity from the SCAR identity when the prior is known, else estimated."""
         if self.prior is not None:
             return float(min(s_orig.mean() / self.prior, 1.0))
-        return _estimate_c(scores[labels == 1], c_est, self.c_quantile)
+        scores = self._c_scores(fitres, c_est)
+        return estimate_c(scores[labels == 1], scores[labels == 0], c_est, self.c_quantile)
+
+    @staticmethod
+    def _c_scores(fitres: dict[str, Any], c_est: str) -> np.ndarray:
+        """The scores an estimator of c reads.
+
+        ``"top"`` only ranks the rows and does that best on the scores of the
+        base model: per-fold calibrators map equal scores of different folds
+        to different values and tie many rows. The Elkan-Noto estimators need
+        the calibrated probabilities ``P(s=1|x)``.
+        """
+        if c_est == "top" and fitres.get("rank") is not None:
+            return fitres["rank"]
+        return fitres["scores"]
+
+    def _set_c_and_prior(
+        self,
+        fitres: dict[str, Any],
+        labels: np.ndarray,
+        s_orig: np.ndarray,
+        c_est: str,
+        rng: np.random.RandomState,
+        validation: dict[str, Any],
+    ) -> None:
+        """Set ``c_``, ``prior_`` and their intervals from the final scores."""
+        scores = fitres["scores"]
+        floor = float(s_orig.mean())  # the prior is at least the labeled share
+        if self.prior is not None or c_est != "top":
+            self.c_ = self._resolve_c(fitres, labels, s_orig, c_est)
+            if self.prior is not None:
+                self.prior_ = float(self.prior)
+            else:
+                self.prior_ = float(np.clip(scores.mean() / self.c_, floor, 1.0))
+            self.c_ci_, self.prior_ci_ = self._bootstrap_cis(scores, labels, s_orig, c_est, rng)
+            return
+
+        rank = self._c_scores(fitres, c_est)
+        region = top_region(rank[labels == 1], rank[labels == 0], alpha=self.ci_alpha)
+        # SCAR identity P(s=1) = c * P(y=1), with the (possibly refined) labels
+        rate = float(labels.mean())
+        self.c_ = region.c
+        self.c_ci_ = (region.c_low, region.c_high)
+        self.prior_ = float(np.clip(rate / region.c, floor, 1.0))
+        self.prior_ci_ = (
+            float(np.clip(rate / region.c_high, floor, self.prior_)),
+            float(np.clip(rate / region.c_low, self.prior_, 1.0)),
+        )
+        validation["c_region"] = {"rows": region.rows, "labeled": region.labeled}
+        low, high = self.prior_ci_
+        if high - low > _WIDE_PRIOR_CI or high >= 0.99:
+            warnings.warn(
+                f"The class prior is poorly determined: estimate {self.prior_:.2f}, "
+                f"{100 * (1 - self.ci_alpha):.0f}% interval {low:.2f} to {high:.2f} "
+                f"({int(labels.sum())} labeled positives). The scores do not single out "
+                "a region that clearly holds only positives. Use more labeled positives "
+                "or a better model, or pass the prior if you know it.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     def _select_c_estimator(
         self,
-        scores: np.ndarray,
+        fitres: dict[str, Any],
         masked_labels: np.ndarray,
         mask_rows: np.ndarray,
         s_orig: np.ndarray,
     ) -> tuple[str, dict[str, float]]:
         """Pick the c estimator maximizing the masked-holdout Lee-Liu criterion."""
+        scores = fitres["scores"]
         candidates: dict[str, float] = {}
         best_est, best_metric = "e1", -np.inf
-        for est in _C_ESTIMATORS:
-            c_val = self._resolve_c(scores, masked_labels, s_orig, est)
+        for est in _AUTO_CANDIDATES:
+            c_val = self._resolve_c(fitres, masked_labels, s_orig, est)
             corrected = np.clip(scores / c_val, 0.0, 1.0)
             metric, _recall = _pu_metric(corrected, mask_rows, self.flip_threshold)
             candidates[est] = metric
@@ -652,7 +771,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             cur = self._fit_scores(X, labels, ids, rng)
             corrected = self._corrected_scores(cur, c_base)
             metric = float(np.mean(corrected[mask_rows] >= self.flip_threshold))
-            c_round = self._resolve_c(cur["scores"], labels, s_orig, c_est)
+            c_round = self._resolve_c(cur, labels, s_orig, c_est)
             history.append(
                 {"round": round_i, "n_flipped": int(n_flip), "metric": metric, "c": c_round}
             )
@@ -734,7 +853,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             c_w = float(min(labels.mean() / self.prior, 1.0))
         else:
             c_est = self.c_estimator if self.c_estimator != "auto" else "e1"
-            c_w = _estimate_c(g[labels == 1], c_est, self.c_quantile)
+            c_scores = self._c_scores(stage1, c_est)
+            c_w = estimate_c(c_scores[labels == 1], c_scores[labels == 0], c_est, self.c_quantile)
 
         rows = fit_rows(self, X, ids)
         X_features, id_array, _groups = rows
@@ -766,6 +886,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             verbose=self.verbose,
             group_col=self.group_col,
             strict=self.strict,
+            n_jobs=self.n_jobs,
         )
         with warnings.catch_warnings():
             # Duplicated IDs are the point: they force group-consistent folds
@@ -774,7 +895,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         self.pu_estimator_ = inner
 
         corrected = inner.predict_proba(X_features, ids=id_array)[:, 1]
-        return {"scores": g, "ci": None, "corrected": corrected}
+        return {"scores": g, "ci": None, "corrected": corrected, "rank": stage1.get("rank")}
 
     def _fit_elkan_noto(self, X: Any, labels: np.ndarray, ids: Any | None) -> dict[str, Any]:
         if self.calibration_method is None:
@@ -786,6 +907,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 verbose=self.verbose,
                 group_col=self.group_col,
                 strict=self.strict,
+                n_jobs=self.n_jobs,
             )
         else:
             inner = OOSCalibratedClassifier(
@@ -797,16 +919,25 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 calibration_method=self.calibration_method,
                 group_col=self.group_col,
                 strict=self.strict,
+                n_jobs=self.n_jobs,
             )
         inner.fit(X, labels, ids=ids)
         # predict_proba on training rows routes through the held-out fold
         # models (and their calibrators): true OOS scores
         scores = inner.predict_proba(X, ids=ids)[:, 1]
+        rank = None
+        if self.calibration_method is not None and self.prior is None and self._ranks_rows():
+            # Out-of-sample scores of the base model, before calibration
+            rank = inner.oos_classifier_.predict_proba(X, ids=ids)[:, 1]
         self.pu_estimator_ = inner
         self.n_features_in_ = inner.n_features_in_
         if hasattr(inner, "feature_names_in_"):
             self.feature_names_in_ = inner.feature_names_in_
-        return {"scores": scores, "ci": None}
+        return {"scores": scores, "ci": None, "rank": rank}
+
+    def _ranks_rows(self) -> bool:
+        """Whether the propensity estimator reads the ranking of the rows."""
+        return self.c_estimator == "top"
 
     def _fit_bagging(
         self,
@@ -823,6 +954,7 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         units = unit_codes(id_array, groups)
         bags = self._draw_bags(units, labels, rng)
         models = []
+        odds = []
         for pos_draw, unl_draw in bags:
             pos_rows = _drawn_rows(np.flatnonzero(labels == 1), pos_draw[units])
             unl_rows = _drawn_rows(np.flatnonzero(labels == 0), unl_draw[units])
@@ -831,9 +963,15 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             model = clone(self.estimator)
             model.fit(X_features.iloc[rows], y_bag)
             models.append(model)
+            odds.append(len(pos_rows) / len(unl_rows))
 
         self.pu_estimator_ = models
         self._bag_models_ = models
+        # A bag holds far more labeled rows per unlabeled row than the data,
+        # so its model predicts P(s=1|x) for the bag, not for the data. The
+        # ratio of the two odds turns one into the other
+        data_odds = np.count_nonzero(labels == 1) / np.count_nonzero(labels == 0)
+        self._bag_shift_ = data_odds / np.asarray(odds)
         # Out-of-bag membership, one row per distinct ID
         id_rows: dict[Any, int] = {}
         for row, key in enumerate(id_keys(id_array)):
@@ -924,10 +1062,20 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         Known IDs use only the bags that did not train on them; unseen IDs
         use all bags. Per-sample intervals are percentile-based over the
         selected bag scores — asymmetric whenever the score spread is.
+
+        Every bag score is first moved from the class balance of its bag to
+        that of the data, so that the average estimates ``P(s=1|x)`` and
+        ``c`` is the labeling propensity, as for the other methods.
         """
         all_scores = np.column_stack(
             [m.predict_proba(X_features)[:, 1] for m in self._bag_models_]
         )  # (m, n_bags)
+        # Models saved by 1.1.0 have no shift: their c_ was estimated on the
+        # bag scale and still fits their scores
+        shift = getattr(self, "_bag_shift_", None)
+        if shift is not None:
+            weighted = all_scores * shift
+            all_scores = weighted / (weighted + 1.0 - all_scores)
 
         use = np.ones_like(all_scores, dtype=bool)
         seen = bag_rows >= 0
@@ -936,8 +1084,9 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
 
         masked = np.where(use, all_scores, np.nan)
         scores = np.nanmean(masked, axis=1)
-        lo = np.nanpercentile(masked, 100 * self.ci_alpha / 2, axis=1)
-        hi = np.nanpercentile(masked, 100 * (1 - self.ci_alpha / 2), axis=1)
+        masked.sort(axis=1)  # NaN last
+        lo = _sorted_nan_quantile(masked, self.ci_alpha / 2)
+        hi = _sorted_nan_quantile(masked, 1 - self.ci_alpha / 2)
         return {"scores": scores, "ci": (lo, hi)}
 
     def _score(self, X: Any, ids: Any | None) -> dict[str, Any]:
@@ -969,9 +1118,12 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     ) -> tuple[tuple[float, float], tuple[float, float]]:
         """Percentile bootstrap CIs for c and the prior (asymmetric).
 
-        Resamples the labeled-positive scores for ``c`` and, jointly, all
-        scores for ``E[g]`` so the prior CI reflects both sources. The
-        interval is widened, if needed, to contain the point estimate.
+        For the Elkan-Noto estimators and a given prior. Resamples the
+        labeled-positive scores for ``c`` and, jointly, all scores for
+        ``E[g]`` so the prior CI reflects both sources. The interval is
+        widened, if needed, to contain the point estimate. It shows the
+        sampling noise of the scores only: the bias of ``"e1"`` under class
+        overlap is not in it.
         """
         n = len(scores)
         a = self.ci_alpha
@@ -991,7 +1143,8 @@ class OOSPUClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             pos_scores = scores[labels == 1]
             n_pos = len(pos_scores)
             for b in range(self.n_bootstrap):
-                c_b = _estimate_c(pos_scores[rng.randint(0, n_pos, n_pos)], c_est, self.c_quantile)
+                resampled = pos_scores[rng.randint(0, n_pos, n_pos)]
+                c_b = estimate_c(resampled, scores[:0], c_est, self.c_quantile)
                 e_g = scores[rng.randint(0, n, n)].mean()
                 c_samples[b] = c_b
                 prior_samples[b] = np.clip(e_g / c_b, floor, 1.0)
